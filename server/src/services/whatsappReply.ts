@@ -8,6 +8,7 @@
 import { appendWhatsAppMessage, resolveOwnerByPhone, type SentPart } from "../db/store.js";
 import {
   sendWhatsAppMessage,
+  splitForTextMessages,
   sendChoiceMessage,
   sendWhatsAppReaction,
   sendWhatsAppLocationRequest,
@@ -150,6 +151,21 @@ export async function sendTextAndRecord(
     wamid = await sendWhatsAppMessage(phone, text);
   } finally {
     recordAssistantMessage(ownerId, phone, historyText, [...earlierParts, ...(wamid ? [{ wamid, text }] : [])]);
+  }
+}
+
+// For long text that isn't a model reply, such as a voice note transcript: as few messages as
+// WhatsApp allows (4096 characters each), not the short bubbles splitIntoChunks makes for chat.
+// History keeps the one full text.
+export async function sendLongTextAndRecord(ownerId: number, phone: string, text: string): Promise<void> {
+  const parts: SentPart[] = [];
+  try {
+    for (const piece of splitForTextMessages(text)) {
+      const wamid = await sendWhatsAppMessage(phone, piece);
+      if (wamid) parts.push({ wamid, text: piece });
+    }
+  } finally {
+    recordAssistantMessage(ownerId, phone, text, parts);
   }
 }
 

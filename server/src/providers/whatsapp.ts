@@ -331,7 +331,7 @@ function truncateLabel(text: string, max: number): string {
 }
 
 // Splits text into plain-message-sized pieces, preferring to break at a newline.
-function splitForTextMessages(text: string): string[] {
+export function splitForTextMessages(text: string): string[] {
   const pieces: string[] = [];
   let rest = text;
   while (rest.length > MAX_TEXT_BODY) {
@@ -602,6 +602,8 @@ export async function sendWhatsAppTypingIndicator(messageId: string): Promise<vo
 // forwarded means the message arrived via WhatsApp's "Forward" action; Meta does not expose the
 // original chat/message it came from (only this boolean), so there's nothing to look up for a
 // forward — the forwarded content itself just arrives as this message's own text/media.
+// voice: the text is a transcript of the user's own voice note (services/voiceNotes.ts), never
+// set by the webhook parser itself.
 export interface IncomingTextMessage {
   kind: "text";
   from: string;
@@ -609,6 +611,7 @@ export interface IncomingTextMessage {
   messageId: string;
   quotedMessageId?: string;
   forwarded?: boolean;
+  voice?: boolean;
 }
 
 export interface IncomingMediaMessage {
@@ -619,6 +622,19 @@ export interface IncomingMediaMessage {
   mimeType: string;
   filename?: string;
   caption?: string;
+  quotedMessageId?: string;
+  forwarded?: boolean;
+}
+
+// A voice note recorded in WhatsApp, or an audio file sent or forwarded. Kept
+// apart from IncomingMediaMessage because it's transcribed rather than saved as a document — see
+// services/voiceNotes.ts.
+export interface IncomingAudioMessage {
+  kind: "audio";
+  from: string;
+  messageId: string;
+  mediaId: string;
+  mimeType: string;
   quotedMessageId?: string;
   forwarded?: boolean;
 }
@@ -658,7 +674,7 @@ export interface IncomingLocationMessage {
   address?: string;
 }
 
-// Any inbound message type we don't have a real handler for yet (audio/voice, sticker, contacts,
+// Any inbound message type we don't have a real handler for yet (sticker, contacts,
 // video, ...). `type` is Meta's raw type string, kept so the caller can log what actually came in
 // rather than a generic "something unsupported".
 export interface IncomingUnsupportedMessage {
@@ -671,6 +687,7 @@ export interface IncomingUnsupportedMessage {
 export type IncomingWhatsAppMessage =
   | IncomingTextMessage
   | IncomingMediaMessage
+  | IncomingAudioMessage
   | IncomingInteractiveMessage
   | IncomingReactionMessage
   | IncomingLocationMessage
@@ -692,6 +709,7 @@ interface WebhookPayload {
           text?: { body?: string };
           image?: { id?: string; mime_type?: string; caption?: string };
           document?: { id?: string; mime_type?: string; filename?: string; caption?: string };
+          audio?: { id?: string; mime_type?: string; voice?: boolean };
           reaction?: { message_id?: string; emoji?: string };
           location?: { latitude?: number; longitude?: number; name?: string; address?: string };
           context?: { id?: string; forwarded?: boolean };
@@ -706,7 +724,7 @@ interface WebhookPayload {
   }>;
 }
 
-const HANDLED_TYPES = new Set(["text", "image", "document", "interactive", "reaction", "location"]);
+const HANDLED_TYPES = new Set(["text", "image", "document", "audio", "interactive", "reaction", "location"]);
 
 /**
  * `onlyForPhoneNumberId`, when given, drops anything addressed to a different one of our numbers
@@ -754,6 +772,15 @@ export function extractIncomingMessages(
             mimeType: m.document.mime_type,
             filename: m.document.filename,
             caption: m.document.caption,
+            ...quoteFields,
+          });
+        } else if (m.type === "audio" && m.from && m.id && m.audio?.id && m.audio.mime_type) {
+          messages.push({
+            kind: "audio",
+            from: m.from,
+            messageId: m.id,
+            mediaId: m.audio.id,
+            mimeType: m.audio.mime_type,
             ...quoteFields,
           });
         } else if (
@@ -816,10 +843,10 @@ export function extractIncomingMessages(
             emoji: m.reaction.emoji,
           });
         } else if (m.from && m.id && !HANDLED_TYPES.has(m.type ?? "")) {
-          // A genuinely different message type we don't have a real handler for (audio/voice,
-          // sticker, contacts, video, ...) — routed somewhere rather than silently dropped, as
+          // A genuinely different message type we don't have a real handler for (sticker,
+          // contacts, video, ...) — routed somewhere rather than silently dropped, as
           // long as we at least know who to reply to. See handleIncoming's "unsupported" branch.
-          // Deliberately excludes text/image/document/interactive: a
+          // Deliberately excludes text/image/document/audio/interactive: a
           // malformed payload of a type we DO handle (missing a required nested field) stays
           // silently dropped rather than surfacing a confusing "can't read that" reply for what's
           // really a corrupt button tap or the like.

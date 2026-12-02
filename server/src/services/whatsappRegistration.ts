@@ -537,11 +537,12 @@ export async function handlePendingRegistration(message: IncomingWhatsAppMessage
     return;
   }
 
-  // Media, location pins, unsupported types (voice, sticker, ...), and reactions all get the
+  // Media, voice notes, location pins, unsupported types (sticker, ...), and reactions all get the
   // same redirect — there's no registration state to advance from any of these, and nobody's
   // registered yet for a reaction to even mean anything.
   if (
     message.kind === "media" ||
+    message.kind === "audio" ||
     message.kind === "unsupported" ||
     message.kind === "reaction" ||
     message.kind === "location"

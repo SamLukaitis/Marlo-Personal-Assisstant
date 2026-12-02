@@ -453,7 +453,8 @@ describe("handleFirstTaskReply", () => {
       expect.any(String),
       undefined,
       undefined,
-      expect.any(Function)
+      expect.any(Function),
+      undefined
     );
     expect(getPendingSetup(ownerId)).toBe("ask_first_task");
     expect(sendWhatsAppReplyButtons).not.toHaveBeenCalled();
@@ -646,7 +647,8 @@ describe("handleNameReply — a reply that isn't a name is answered, not dropped
       expect.any(String),
       undefined,
       undefined,
-      expect.any(Function)
+      expect.any(Function),
+      undefined
     );
     expect(getPendingSetup(ownerId)).toBe("ask_name");
 

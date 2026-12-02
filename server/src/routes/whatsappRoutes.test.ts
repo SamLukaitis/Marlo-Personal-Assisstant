@@ -63,6 +63,9 @@ vi.mock("../services/whatsappReply.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/whatsappReply.js")>()),
   sendAssistantReply: vi.fn(),
 }));
+vi.mock("../services/voiceNotes.js", () => ({
+  handleVoiceNote: vi.fn(),
+}));
 vi.mock("../services/actionHandlers.js", () => ({
   handlePendingActionReply: vi.fn().mockResolvedValue(false),
 }));
@@ -95,6 +98,7 @@ const { handlePendingActionReply } = await import("../services/actionHandlers.js
 const { handlePendingRegistration } = await import("../services/whatsappRegistration.js");
 const { maybeUpdateConversationSummary } = await import("../services/conversationSummary.js");
 const { LONG_DEBOUNCE_MS } = await import("../services/messageBatching.js");
+const { handleVoiceNote } = await import("../services/voiceNotes.js");
 const { handleIncoming } = await import("./whatsappRoutes.js");
 
 // Advances fake timers past the longest possible debounce delay, letting a message queued via
@@ -305,6 +309,50 @@ describe("handleIncoming — unsupported message types", () => {
     // Counted for the Portal's Feature use tab, so we can see what people try to send.
     expect(recordFeatureMessage).toHaveBeenCalledWith(expect.anything(), "whatsapp", new Map([["unsupported:sticker", 1]]));
     logSpy.mockRestore();
+  });
+});
+
+describe("handleIncoming — voice notes", () => {
+  const voiceNote = { kind: "audio" as const, from: "447900000030", messageId: "m30", mediaId: "media-30", mimeType: "audio/ogg" };
+  const transcribed = {
+    kind: "text" as const,
+    from: "447900000030",
+    text: "What's on my calendar tomorrow?",
+    messageId: "m30",
+    voice: true,
+  };
+
+  it("answers the user's own voice note as if typed, with history marking it as a voice note", async () => {
+    vi.mocked(handleVoiceNote).mockResolvedValue(transcribed);
+    vi.mocked(runAssistantChat).mockResolvedValue({ text: "Two meetings tomorrow." });
+
+    await handleIncoming(voiceNote);
+    await flushBatch();
+
+    expect(appendWhatsAppMessage).toHaveBeenCalledWith(
+      42, "447900000030", "user", "[Voice note] What's on my calendar tomorrow?", ["m30"]
+    );
+    expect(runAssistantChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands a spoken answer to the setup steps the same as a typed one", async () => {
+    vi.mocked(handleVoiceNote).mockResolvedValue({ ...transcribed, text: "Jake" });
+    vi.mocked(handleNameReply).mockResolvedValue(true);
+
+    await handleIncoming(voiceNote);
+
+    expect(handleNameReply).toHaveBeenCalledWith(42, expect.objectContaining({ kind: "text", text: "Jake" }));
+    expect(runAssistantChat).not.toHaveBeenCalled();
+  });
+
+  it("stops once a forwarded note's transcript (or an error) has been sent", async () => {
+    vi.mocked(handleVoiceNote).mockResolvedValue(null);
+
+    await handleIncoming({ ...voiceNote, forwarded: true });
+    await flushBatch();
+
+    expect(handleNameReply).not.toHaveBeenCalled();
+    expect(runAssistantChat).not.toHaveBeenCalled();
   });
 });
 

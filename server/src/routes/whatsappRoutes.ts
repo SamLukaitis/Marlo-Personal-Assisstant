@@ -34,6 +34,7 @@ import { resolveQuotedMessageContext } from "../services/quotedMessage.js";
 import { queueForAssistant, looksComplete } from "../services/messageBatching.js";
 import { DOCUMENT_SENT_MARKER, UNSUPPORTED_TOOL_PREFIX } from "../services/featureUsage.js";
 import { sendTextAndRecord, sendScriptedText } from "../services/whatsappReply.js";
+import { handleVoiceNote } from "../services/voiceNotes.js";
 
 export const whatsappRoutes = Router();
 
@@ -163,6 +164,23 @@ export async function handleIncoming(message: IncomingWhatsAppMessage): Promise<
     console.error("whatsapp: memory extraction failed", err)
   );
 
+  // A voice note is transcribed here, before anything below looks at the message, so the user's
+  // own note carries on as if typed: a spoken setup answer or "yes" works the same as a typed one.
+  // A forwarded note (someone else's words) just gets its transcript back and stops here, as does
+  // any failure — handleVoiceNote has already replied in both cases.
+  if (message.kind === "audio") {
+    let transcribed: Awaited<ReturnType<typeof handleVoiceNote>>;
+    try {
+      transcribed = await handleVoiceNote(ownerId, message);
+    } catch (err) {
+      console.error("whatsapp: failed to handle voice note", err);
+      await sendScriptedText(message.from, "Sorry, something went wrong on my side. Send that again in a moment and I'll have another go.").catch(() => {});
+      return;
+    }
+    if (!transcribed) return;
+    message = transcribed;
+  }
+
   // The blocking free-text setup steps (ask_name, ask_first_task) — each either consumes a "skip"
   // (or, for ask_name, saves the name) and advances the chain, or forwards the message to
   // ordinary chat handling and advances right after. Checked first since they're the earliest
@@ -188,7 +206,9 @@ export async function handleIncoming(message: IncomingWhatsAppMessage): Promise<
         message.text,
         message.messageId,
         message.quotedMessageId,
-        message.forwarded
+        message.forwarded,
+        undefined,
+        message.voice
       );
     } else if (message.kind === "media") {
       await handleMedia(
@@ -220,11 +240,11 @@ export async function handleIncoming(message: IncomingWhatsAppMessage): Promise<
       const label = message.emoji ? message.emoji : "(removed)";
       appendWhatsAppMessage(ownerId, message.from, "user", `[reacted ${label} to a message]`);
     } else if (message.kind === "unsupported") {
-      // Voice/audio, sticker, contacts, video, etc. — nothing reads these yet. Tell the user
+      // Sticker, contacts, video, etc. — nothing reads these yet. Tell the user
       // plainly rather than staying silent, and log the raw type so it's visible which ones are
       // actually showing up in practice.
       console.log("whatsapp: unsupported message type", { ownerId, type: message.type });
-      // Counted in the Portal's Feature use tab: lots of voice notes means voice is worth building.
+      // Counted in the Portal's Feature use tab: shows which of these are worth building next.
       // Bookkeeping only, so a failure here mustn't stop the reply below.
       try {
         recordFeatureMessage(ownerId, "whatsapp", new Map([[`${UNSUPPORTED_TOOL_PREFIX}${message.type}`, 1]]));

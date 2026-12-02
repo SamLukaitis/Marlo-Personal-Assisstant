@@ -13,6 +13,7 @@ import { resolveQuotedMessageContext } from "./quotedMessage.js";
 import { sendTextAndRecord } from "./whatsappReply.js";
 import { queueForAssistant, looksComplete } from "./messageBatching.js";
 import { setUserTimezoneFromLocation } from "./userTimezone.js";
+import { VOICE_NOTE_PREFIX } from "./featureUsage.js";
 
 // Friendly, non-leaky wording per failure reason — never expose the raw fetch/DNS error detail
 // to the end user, just enough for them to know what to do next.
@@ -99,6 +100,8 @@ export async function handleLocation(
 
 // afterReply, if given, runs once this message has actually been answered — the assistant reply is
 // debounced (messageBatching.ts), so it usually hasn't been sent yet when this returns.
+// voice: text is a transcript of the user's voice note (services/voiceNotes.ts). Only the history
+// line is marked, so "help", "stop updates" and the like still work when spoken.
 export async function handleText(
   ownerId: number,
   from: string,
@@ -106,10 +109,12 @@ export async function handleText(
   messageId: string,
   quotedMessageId?: string,
   forwarded?: boolean,
-  afterReply?: () => Promise<void>
+  afterReply?: () => Promise<void>,
+  voice?: boolean
 ): Promise<void> {
   // The user's own wamid too, so a swipe on something they said earlier resolves as well.
-  const rowId = appendWhatsAppMessage(ownerId, from, "user", text, [messageId]);
+  const historyText = voice ? `${VOICE_NOTE_PREFIX} ${text}` : text;
+  const rowId = appendWhatsAppMessage(ownerId, from, "user", historyText, [messageId]);
 
   // "help"/"menu" short-circuits straight to the same canned overview used at first contact —
   // instant, free, and worded consistently regardless of how the model might otherwise phrase
@@ -153,6 +158,6 @@ export async function handleText(
   // the real resolved content at flush time so the model answers from what the swipe-reply
   // actually pointed at instead of guessing — see quotedMessage.ts.
   const quotedContext = resolveQuotedMessageContext(ownerId, quotedMessageId, forwarded, from);
-  const override = quotedContext ? `${quotedContext}\n\n${text}` : null;
+  const override = quotedContext ? `${quotedContext}\n\n${historyText}` : null;
   queueForAssistant(ownerId, from, messageId, rowId, override, looksComplete(text), afterReply);
 }

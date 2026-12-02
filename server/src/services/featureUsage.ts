@@ -6,10 +6,15 @@
 // The line handleMedia (routes/whatsappRoutes.ts) puts in front of a sent photo or document's
 // extracted text. runAssistantChat looks for it to count "sent a photo or document".
 export const DOCUMENT_SENT_MARKER = "[A document was just sent via WhatsApp";
+// What chatDispatch.handleText puts in front of a transcribed voice note in history. The model is
+// told what it means (assistant.ts), and runAssistantChat looks for it to count "voice command".
+export const VOICE_NOTE_PREFIX = "[Voice note]";
 
 // Not real tools: recorded alongside them so the Portal can show them in the same tables.
 export const DOCUMENT_SENT_TOOL = "document_sent";
 export const UNSUPPORTED_TOOL_PREFIX = "unsupported:";
+export const VOICE_COMMAND_TOOL = "voice_command";
+export const VOICE_TRANSCRIPT_TOOL = "voice_transcript";
 
 export const FEATURE_AREAS = {
   email: "Email",
@@ -27,6 +32,7 @@ export const FEATURE_AREAS = {
   phone: "Phone actions & app links",
   settings: "Briefings, alerts & setup",
   joyce: "Joyce link",
+  voice: "Voice notes",
   unmet: "Asked for something Marlo can't do",
   unsupported: "Sent something Marlo can't read",
   chat: "Just conversation (no tools)",
@@ -73,6 +79,9 @@ const TOOL_AREAS: Record<string, FeatureArea | "helper"> = {
   list_recent_documents: "files",
   send_document: "files",
   [DOCUMENT_SENT_TOOL]: "files",
+
+  [VOICE_COMMAND_TOOL]: "voice",
+  [VOICE_TRANSCRIPT_TOOL]: "voice",
 
   create_trip: "travel",
   link_to_trip: "travel",
@@ -153,6 +162,8 @@ const UNSUPPORTED_LABELS: Record<string, string> = {
 // searches for; the made-up ones get a readable one.
 export function toolLabel(tool: string): string {
   if (tool === DOCUMENT_SENT_TOOL) return "Sent a photo or document";
+  if (tool === VOICE_COMMAND_TOOL) return "Spoke a voice note to Marlo";
+  if (tool === VOICE_TRANSCRIPT_TOOL) return "Forwarded a voice note to transcribe";
   if (tool.startsWith(UNSUPPORTED_TOOL_PREFIX)) {
     const type = tool.slice(UNSUPPORTED_TOOL_PREFIX.length);
     return `Sent ${UNSUPPORTED_LABELS[type] ?? `a ${type} message`}`;

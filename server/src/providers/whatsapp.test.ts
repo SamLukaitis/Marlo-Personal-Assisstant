@@ -322,6 +322,45 @@ describe("extractIncomingMessages — unsupported message types", () => {
   });
 });
 
+describe("extractIncomingMessages — voice notes", () => {
+  const audioPayload = (extra: Record<string, unknown> = {}) => ({
+    entry: [
+      {
+        changes: [
+          {
+            value: {
+              messages: [
+                {
+                  from: "447000000001",
+                  id: "wamid.voice1",
+                  type: "audio",
+                  audio: { id: "media-1", mime_type: "audio/ogg; codecs=opus", voice: true },
+                  ...extra,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+
+  it("parses a voice note into an audio message, no longer the unsupported bucket", () => {
+    expect(extractIncomingMessages(audioPayload())).toEqual([
+      { kind: "audio", from: "447000000001", messageId: "wamid.voice1", mediaId: "media-1", mimeType: "audio/ogg; codecs=opus" },
+    ]);
+  });
+
+  it("keeps the forwarded flag, which decides between a command and a transcript", () => {
+    const [m] = extractIncomingMessages(audioPayload({ context: { forwarded: true } }));
+    expect(m).toMatchObject({ kind: "audio", forwarded: true });
+  });
+
+  it("drops an audio message with no media id rather than replying to a corrupt payload", () => {
+    expect(extractIncomingMessages(audioPayload({ audio: { mime_type: "audio/ogg" } }))).toEqual([]);
+  });
+});
+
 describe("extractIncomingMessages — which of our numbers it was sent to", () => {
   // Joyce's number sits on the same Meta app as Marlo's, so Marlo's webhook can receive
   // messages meant for her. Marlo must ignore those rather than answer them.
