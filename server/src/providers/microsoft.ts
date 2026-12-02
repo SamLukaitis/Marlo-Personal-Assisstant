@@ -9,6 +9,7 @@ import type {
   ChatThread,
   ContactHit,
   EventInput,
+  EventSnapshot,
   EmailAttachment,
   SendResult,
   UnsubscribeInfo,
@@ -660,7 +661,7 @@ export async function microsoftListEventsBetween(
   const data = await graphGet<{ value: GraphEvent[] }>(
     account,
     `/me/calendarview?startDateTime=${from.toISOString()}&endDateTime=${to.toISOString()}` +
-      `&$orderby=start/dateTime&$top=${top}&$select=id,subject,start,end,isAllDay,location,webLink`,
+      `&$orderby=start/dateTime&$top=${top}&$select=id,subject,start,end,isAllDay,location,webLink,isReminderOn,reminderMinutesBeforeStart,type`,
     // UTC is Graph's default too, but pin it so graphDateTimeToIso can rely on it.
     { Prefer: 'outlook.timezone="UTC"' }
   );
@@ -911,6 +912,16 @@ interface GraphEvent {
   end?: GraphDateTime;
   location?: { displayName?: string };
   webLink?: string;
+  isReminderOn?: boolean;
+  reminderMinutesBeforeStart?: number;
+  type?: string;
+}
+
+// Outlook holds one reminder per event, so it gets the earliest of the user's alerts.
+function graphReminderBody(alertMinutes: number[] | undefined) {
+  if (!alertMinutes) return {};
+  const minutes = alertMinutes.filter((m) => m >= 0);
+  return minutes.length ? { isReminderOn: true, reminderMinutesBeforeStart: Math.max(...minutes) } : { isReminderOn: false };
 }
 
 // Graph gives a wall-clock dateTime ("2026-09-15T09:00:00.0000000") plus a separate timeZone, and
@@ -955,6 +966,12 @@ function graphEventToCalendarEvent(account: AccountRow, e: GraphEvent): Calendar
     ...(allDay ? { allDay: true } : {}),
     location: e.location?.displayName || undefined,
     link: e.webLink,
+    ...(e.isReminderOn === true && typeof e.reminderMinutesBeforeStart === "number"
+      ? { alertMinutes: [e.reminderMinutesBeforeStart] }
+      : e.isReminderOn === false
+        ? { alertMinutes: [] }
+        : {}),
+    ...(e.type === "occurrence" || e.type === "exception" ? { recurring: true } : {}),
   };
 }
 
@@ -976,6 +993,7 @@ export async function microsoftCreateEvent(
     start: graphEventTime(input.start, input.startTimeZone, input.allDay),
     end: graphEventTime(input.end, input.endTimeZone, input.allDay),
     ...(input.allDay ? { isAllDay: true } : {}),
+    ...graphReminderBody(input.alertMinutes),
   });
   return graphEventToCalendarEvent(account, event);
 }
@@ -995,8 +1013,28 @@ export async function microsoftUpdateEvent(
     ...(input.end !== undefined ? { end: graphEventTime(input.end, input.endTimeZone, input.allDay) } : {}),
     // Graph rejects a timed start/end on an event still flagged all-day (and the reverse).
     ...(input.start !== undefined || input.end !== undefined ? { isAllDay: input.allDay === true } : {}),
+    ...graphReminderBody(input.alertMinutes),
   });
   return graphEventToCalendarEvent(account, event);
+}
+
+// One event as it is now, for the calendar change log (so a change can be undone).
+export async function microsoftGetEvent(account: AccountRow, eventId: string): Promise<EventSnapshot> {
+  const e = await graphGet<GraphEvent & { body?: { content?: string; contentType?: string } }>(
+    account,
+    `/me/events/${encodeURIComponent(eventId)}?$select=id,subject,start,end,isAllDay,location,body,isReminderOn,reminderMinutesBeforeStart`,
+    { Prefer: 'outlook.timezone="UTC" outlook.body-content-type="text"' }
+  );
+  const ev = graphEventToCalendarEvent(account, e);
+  return {
+    title: ev.title,
+    start: ev.start,
+    end: ev.end,
+    allDay: !!ev.allDay,
+    ...(ev.location ? { location: ev.location } : {}),
+    ...(e.body?.content?.trim() ? { description: e.body.content.trim() } : {}),
+    alertMinutes: ev.alertMinutes ?? null,
+  };
 }
 
 export async function microsoftDeleteEvent(account: AccountRow, eventId: string): Promise<void> {

@@ -22,6 +22,17 @@ vi.mock("../services/hub.js", async (importOriginal) => {
   };
 });
 
+const mockCreatePlanEvent = vi.fn();
+const mockUpdateCalendarEvent = vi.fn();
+vi.mock("../services/calendarSync.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/calendarSync.js")>();
+  return {
+    ...actual,
+    createPlanEvent: (...args: unknown[]) => mockCreatePlanEvent(...args),
+    updateCalendarEvent: (...args: unknown[]) => mockUpdateCalendarEvent(...args),
+  };
+});
+
 import {
   buildToolsForOwner,
   buildSystemPrompt,
@@ -299,19 +310,18 @@ describe("runTool defense-in-depth", () => {
 // timezone (a flight, a trip abroad) always ended up in the user's home timezone instead of the
 // event's real local time. See providers/google.calendarEvent.test.ts and
 // microsoft.calendarEvent.test.ts for the provider-level fix — this covers that runTool actually
-// threads the tool's start_timezone/end_timezone input through to hubCreateEvent/hubUpdateEvent
-// as EventInput's startTimeZone/endTimeZone.
-describe("create_calendar_event / update_calendar_event — timezone passthrough", () => {
+// threads the tool's start_timezone/end_timezone input through to the calendar code
+// (services/calendarSync.ts, which writes the event to each of the user's calendars).
+describe("create_calendar_event / update_calendar_event — times and alerts", () => {
   beforeEach(() => {
-    mockHubCreateEvent.mockReset().mockResolvedValue({ id: "evt-1" });
-    mockHubUpdateEvent.mockReset().mockResolvedValue({ id: "evt-1" });
+    mockCreatePlanEvent.mockReset().mockResolvedValue({ event_ref: "plan:1" });
+    mockUpdateCalendarEvent.mockReset().mockResolvedValue({ event_ref: "plan:1" });
   });
 
-  it("threads start_timezone/end_timezone into hubCreateEvent's EventInput", async () => {
+  it("threads start_timezone/end_timezone into the plan's times", async () => {
     const user = findOrCreateUserByEmail(uniqueEmail("event-tz-create"));
 
     await runTool(user.id, "create_calendar_event", {
-      account_id: 1,
       title: "Flight to Lima",
       start: "2026-09-19T17:29:00",
       end: "2026-09-19T20:35:00",
@@ -319,10 +329,14 @@ describe("create_calendar_event / update_calendar_event — timezone passthrough
       end_timezone: "America/Lima",
     });
 
-    expect(mockHubCreateEvent).toHaveBeenCalledWith(
+    expect(mockCreatePlanEvent).toHaveBeenCalledWith(
       user.id,
-      1,
-      expect.objectContaining({ startTimeZone: "America/Bogota", endTimeZone: "America/Lima" })
+      expect.any(String),
+      expect.objectContaining({
+        title: "Flight to Lima",
+        role: "personal",
+        times: expect.objectContaining({ startTimeZone: "America/Bogota", endTimeZone: "America/Lima" }),
+      })
     );
   });
 
@@ -330,54 +344,71 @@ describe("create_calendar_event / update_calendar_event — timezone passthrough
     const user = findOrCreateUserByEmail(uniqueEmail("event-tz-create-omitted"));
 
     await runTool(user.id, "create_calendar_event", {
-      account_id: 1,
       title: "Dentist",
       start: "2026-09-19T09:00:00Z",
       end: "2026-09-19T09:30:00Z",
     });
 
-    const eventInput = mockHubCreateEvent.mock.calls[0][2];
-    expect(eventInput).toMatchObject({ title: "Dentist", start: "2026-09-19T09:00:00Z", end: "2026-09-19T09:30:00Z" });
-    expect(eventInput.startTimeZone).toBeUndefined();
-    expect(eventInput.endTimeZone).toBeUndefined();
+    const times = mockCreatePlanEvent.mock.calls[0][2].times;
+    expect(times).toMatchObject({ start: "2026-09-19T09:00:00Z", end: "2026-09-19T09:30:00Z" });
+    expect(times.startTimeZone).toBeUndefined();
+    expect(times.endTimeZone).toBeUndefined();
   });
 
   // The reported bug: "add X to my calendar at 3pm" failed or landed at the wrong hour, because the
   // model was left to convert local time to UTC and often passed the plain clock time instead.
-  it("reads a plain clock time as the user's own local time and reports when it was saved", async () => {
+  it("reads a plain clock time as the user's own local time", async () => {
     const user = findOrCreateUserByEmail(uniqueEmail("event-local-time"));
     setUserTimezone(user.id, "America/Argentina/Mendoza");
-    mockHubCreateEvent.mockResolvedValue({ id: "evt-1", start: "2026-11-14T18:00:00Z", end: "2026-11-14T19:00:00Z" });
 
-    const result = (await runTool(user.id, "create_calendar_event", {
-      account_id: 1,
-      title: "Wine tour",
-      start: "2026-11-14T15:00:00",
-    })) as { saved_as?: string };
+    await runTool(user.id, "create_calendar_event", { title: "Wine tour", start: "2026-11-14T15:00:00" });
 
-    expect(mockHubCreateEvent).toHaveBeenCalledWith(
+    expect(mockCreatePlanEvent).toHaveBeenCalledWith(
       user.id,
-      1,
+      "America/Argentina/Mendoza",
       expect.objectContaining({
-        start: "2026-11-14T15:00:00",
-        startTimeZone: "America/Argentina/Mendoza",
-        end: "2026-11-14T16:00:00",
-        endTimeZone: "America/Argentina/Mendoza",
+        times: expect.objectContaining({
+          start: "2026-11-14T15:00:00",
+          startTimeZone: "America/Argentina/Mendoza",
+          end: "2026-11-14T16:00:00",
+          endTimeZone: "America/Argentina/Mendoza",
+        }),
       })
     );
-    expect(result.saved_as).toBe("Sat 14 Nov 2026, 15:00–16:00 (America/Argentina/Mendoza time)");
   });
 
   it("creates an all-day event from plain dates", async () => {
     const user = findOrCreateUserByEmail(uniqueEmail("event-all-day"));
 
-    await runTool(user.id, "create_calendar_event", { account_id: 1, title: "Ibiza", start: "2026-12-19", end: "2026-12-22" });
+    await runTool(user.id, "create_calendar_event", { title: "Ibiza", start: "2026-12-19", end: "2026-12-22" });
 
-    expect(mockHubCreateEvent).toHaveBeenCalledWith(
-      user.id,
-      1,
-      expect.objectContaining({ allDay: true, start: "2026-12-19", end: "2026-12-23" })
-    );
+    expect(mockCreatePlanEvent.mock.calls[0][2].times).toMatchObject({ allDay: true, start: "2026-12-19", end: "2026-12-23" });
+  });
+
+  it("passes work, one-service and alert choices through, and refuses bad alerts", async () => {
+    const user = findOrCreateUserByEmail(uniqueEmail("event-work-alerts"));
+    setUserTimezone(user.id, "Europe/London");
+
+    await runTool(user.id, "create_calendar_event", {
+      title: "Board meeting",
+      start: "2026-12-10T10:00:00",
+      calendar: "work",
+      only: "outlook",
+      alerts: [{ minutes_before: 10 }, { time: "18:00", day_offset: -1 }],
+    });
+    const bad = await runTool(user.id, "create_calendar_event", {
+      title: "Board meeting",
+      start: "2026-12-10T10:00:00",
+      alerts: [{ time: "25:00" }],
+    });
+
+    expect(mockCreatePlanEvent).toHaveBeenCalledTimes(1);
+    expect(mockCreatePlanEvent.mock.calls[0][2]).toMatchObject({
+      role: "work",
+      only: "microsoft",
+      alerts: [{ minutesBefore: 10 }, { dayOffset: -1, time: "18:00" }],
+    });
+    expect(bad).toEqual({ error: expect.stringMatching(/^Not saved: /) });
   });
 
   it("refuses times it can't place instead of sending them to the calendar", async () => {
@@ -385,36 +416,34 @@ describe("create_calendar_event / update_calendar_event — timezone passthrough
     setUserTimezone(user.id, "Europe/London");
 
     const backwards = await runTool(user.id, "create_calendar_event", {
-      account_id: 1,
       title: "Lunch",
       start: "2026-11-14T15:00:00",
       end: "2026-11-14T03:00:00",
     });
-    const garbage = await runTool(user.id, "update_calendar_event", { account_id: 1, event_id: "evt-1", start: "tomorrow at 3" });
+    const garbage = await runTool(user.id, "update_calendar_event", { event_ref: "plan:1", start: "tomorrow at 3" });
 
     expect(backwards).toEqual({ error: expect.stringMatching(/^Not saved: /) });
     expect(garbage).toEqual({ error: expect.stringMatching(/^Not saved: /) });
-    expect(mockHubCreateEvent).not.toHaveBeenCalled();
-    expect(mockHubUpdateEvent).not.toHaveBeenCalled();
+    expect(mockCreatePlanEvent).not.toHaveBeenCalled();
+    expect(mockUpdateCalendarEvent).not.toHaveBeenCalled();
   });
 
-  it("threads start_timezone/end_timezone into hubUpdateEvent's EventInput too", async () => {
+  it("threads start_timezone/end_timezone into an update too", async () => {
     const user = findOrCreateUserByEmail(uniqueEmail("event-tz-update"));
 
     await runTool(user.id, "update_calendar_event", {
-      account_id: 1,
-      event_id: "evt-1",
+      event_ref: "plan:7",
       start: "2026-09-19T18:00:00",
       end: "2026-09-19T21:00:00",
       start_timezone: "America/Bogota",
       end_timezone: "America/Lima",
     });
 
-    expect(mockHubUpdateEvent).toHaveBeenCalledWith(
+    expect(mockUpdateCalendarEvent).toHaveBeenCalledWith(
       user.id,
-      1,
-      "evt-1",
-      expect.objectContaining({ startTimeZone: "America/Bogota", endTimeZone: "America/Lima" })
+      expect.any(String),
+      "plan:7",
+      expect.objectContaining({ times: expect.objectContaining({ startTimeZone: "America/Bogota", endTimeZone: "America/Lima" }) })
     );
   });
 });
@@ -2071,5 +2100,24 @@ describe("watch_emails tool", () => {
     expect(await runTool(user.id, "watch_emails", { action: "remove", id })).toMatchObject({ ok: true });
     expect(await runTool(user.id, "watch_emails", { action: "remove", id })).toMatchObject({ error: "no watch with that id" });
     expect(buildSystemPrompt(user.id)).not.toContain("Jazz Fest tickets");
+  });
+});
+
+describe("calendar planning is admin-only until switched on", () => {
+  it("tells the model to add plans without asking only when planning is on", async () => {
+    const { setUserAdmin } = await import("../db/store.js");
+    const { setCalendarPrefs } = await import("../services/calendarSync.js");
+    const tester = findOrCreateUserByEmail(uniqueEmail("planning-tester"));
+    const admin = findOrCreateUserByEmail(uniqueEmail("planning-admin"));
+    setUserAdmin(admin.id, true);
+
+    expect(buildSystemPrompt(tester.id)).not.toContain("Plans go on the calendar without being asked");
+    expect(buildSystemPrompt(tester.id)).toContain("only when the user asks you to");
+    expect(buildSystemPrompt(admin.id)).toContain("Plans go on the calendar without being asked");
+
+    setCalendarPrefs(tester.id, { planning: true });
+    expect(buildSystemPrompt(tester.id)).toContain("Plans go on the calendar without being asked");
+    // Both are told every change is logged and can be undone.
+    expect(buildSystemPrompt(admin.id)).toContain("undo_calendar_change");
   });
 });

@@ -63,6 +63,18 @@ vi.mock("./attention.js", () => ({
   deliverDueAttentionItems: vi.fn(() => Promise.resolve()),
 }));
 
+vi.mock("./calendarReminders.js", () => ({
+  refreshCalendarReminders: vi.fn(async () => {}),
+}));
+
+vi.mock("./calendarOffers.js", () => ({
+  sendDueCalendarOffers: vi.fn(async () => {}),
+}));
+
+vi.mock("../db/calendarStore.js", () => ({
+  pruneCalendarReminderLedger: vi.fn(),
+}));
+
 vi.mock("./phoneActions.js", () => ({
   sweepStalledPhoneActions: vi.fn(() => Promise.resolve()),
 }));

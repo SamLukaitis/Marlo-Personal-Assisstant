@@ -116,7 +116,20 @@ const CONFIRM_RESULT_LABEL: Record<string, (result: unknown) => string> = {
     }
     return r?.reason ?? "Sorry, I couldn't unsubscribe from that sender.";
   },
-  delete_calendar_event: () => "✓ Deleted.",
+  delete_calendar_event: (result) => {
+    const r = result as { error?: string; deleted_from?: string[] } | undefined;
+    if (r?.error) return r.error;
+    return r?.deleted_from?.length ? `✓ Deleted from ${r.deleted_from.join(" and ")}.` : "✓ Deleted.";
+  },
+  // The Add button on an "add this to your calendar?" question (calendarOffers.ts).
+  create_calendar_event: (result) => {
+    const r = result as { error?: string; saved_on?: string[]; saved_as?: string; not_saved_on?: string[] } | undefined;
+    if (!r || r.error) return `Sorry, I couldn't add it: ${r?.error?.replace(/^Not saved: /, "") ?? "the calendar didn't answer"}`;
+    const on = r.saved_on?.length ? ` to ${r.saved_on.join(" and ")}` : "";
+    const when = r.saved_as ? `: ${r.saved_as.replace(/ \([^)]*time\)$/, "")}` : "";
+    const missed = r.not_saved_on?.length ? ` Couldn't add it to ${r.not_saved_on.join(" and ")}.` : "";
+    return `✓ Added${on}${when}.${missed}`;
+  },
   send_email: () => "✓ Sent.",
   undo_expense: (result) => {
     const deleted = (result as { deleted?: { vendor?: string; amountPence?: number; currency?: string } } | undefined)

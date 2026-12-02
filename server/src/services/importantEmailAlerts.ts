@@ -5,6 +5,7 @@
 // match against) can catch. See
 // docs/superpowers/specs/2026-08-26-important-email-alerts-design.md.
 
+import { offerEmailEventForCalendar } from "./calendarOffers.js";
 import {
   hubListNewMessages,
   hubListMessages,
@@ -263,6 +264,8 @@ export async function checkForImportantEmails(ownerId: number, opts: { watchOnly
     });
     markAlerted(ownerId, messageKey(m));
     saveFlaggedEmail(ownerId, m, { ...match, summary: details.summary });
+    // A booking or deadline with a date: ask whether to put it on the calendar (calendarOffers.ts).
+    await offerEmailEventForCalendar(ownerId, match.category, details, `msg:${m.accountId}:${m.id}`);
   }
 }
 

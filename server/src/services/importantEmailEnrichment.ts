@@ -3,6 +3,7 @@
 // truncated preview. See docs/superpowers/specs/2026-09-28-attention-gate-design.md.
 import Anthropic from "@anthropic-ai/sdk";
 import { recordApiUsage } from "../db/store.js";
+import { IANAZone } from "luxon";
 import { tidySnippet } from "./htmlToText.js";
 
 export interface EnrichmentInput {
@@ -18,6 +19,10 @@ export interface EnrichmentResult {
   summary: string;
   kind?: "flight" | "hotel" | "restaurant" | "other";
   eventStart?: string;
+  eventEnd?: string;
+  eventTimezone?: string;
+  location?: string;
+  calendarTitle?: string;
   dueDate?: string;
   reference?: string;
   flightNumber?: string;
@@ -40,7 +45,12 @@ export function buildEnrichmentPrompt(input: EnrichmentInput): string {
     "where it fits, with every specific (name, flight/reference number, amount, date, time, place) in " +
     "WhatsApp bold (*text*). event_start: when the booked thing starts — 'YYYY-MM-DDTHH:MM:SS+HH:MM' " +
     "if the email states a time (use the offset of the place it happens), else 'YYYY-MM-DD'. due_date: " +
-    "'YYYY-MM-DD' a bill is due or a subscription charges. kind: flight, hotel, restaurant or other, " +
+    "'YYYY-MM-DD' a bill is due or a subscription charges. event_end: when it ends, same format as " +
+    "event_start (a flight's arrival, a hotel's check-out date, an appointment's end), only if stated. " +
+    "event_timezone: the IANA timezone where the event starts (e.g. 'Europe/Paris'), when the place is " +
+    "clear. location: the venue or address, or for a flight the departure airport. calendar_title: a " +
+    "short calendar event title, e.g. 'Dinner at Dishoom', 'Flight BA117 to New York', 'Dentist', " +
+    "'Pay British Gas bill (£84)'. kind: flight, hotel, restaurant or other, " +
     "for bookings only. needs_action: true only if the user must do something themselves. Leave out " +
     "anything the email doesn't state — never guess a date.\n\n" +
     `From: ${input.from}\nSubject: ${input.subject}\n\n${body}`
@@ -61,6 +71,14 @@ export function parseEnrichment(raw: unknown): EnrichmentResult | null {
   if (kind && (KINDS as readonly string[]).includes(kind)) result.kind = kind as EnrichmentResult["kind"];
   const eventStart = str(r.event_start);
   if (eventStart && (DATE_ONLY.test(eventStart) || DATE_TIME.test(eventStart))) result.eventStart = eventStart;
+  const eventEnd = str(r.event_end);
+  if (eventEnd && (DATE_ONLY.test(eventEnd) || DATE_TIME.test(eventEnd))) result.eventEnd = eventEnd;
+  const eventTimezone = str(r.event_timezone);
+  if (eventTimezone && IANAZone.isValidZone(eventTimezone)) result.eventTimezone = eventTimezone;
+  const location = str(r.location);
+  if (location) result.location = location;
+  const calendarTitle = str(r.calendar_title);
+  if (calendarTitle) result.calendarTitle = calendarTitle.slice(0, 120);
   const dueDate = str(r.due_date);
   if (dueDate && DATE_ONLY.test(dueDate)) result.dueDate = dueDate;
   const reference = str(r.reference);
@@ -92,6 +110,10 @@ const ENRICH_TOOL: Anthropic.Tool = {
       summary: { type: "string" },
       kind: { type: "string", enum: [...KINDS] },
       event_start: { type: "string" },
+      event_end: { type: "string" },
+      event_timezone: { type: "string" },
+      location: { type: "string" },
+      calendar_title: { type: "string" },
       due_date: { type: "string" },
       reference: { type: "string" },
       flight_number: { type: "string" },

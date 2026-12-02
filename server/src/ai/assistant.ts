@@ -137,17 +137,32 @@ import {
   hubSendMessage,
   hubListChats,
   hubSearchChats,
-  hubCreateEvent,
-  hubUpdateEvent,
-  hubDeleteEvent,
   hubArchiveMessages,
   hubAddLabel,
   hubSearchContacts,
   hubFlaggedMessages,
 } from "../services/hub.js";
 import { unsubscribeFromMessage } from "../services/unsubscribe.js";
-import type { UnifiedMessage, EventInput } from "../providers/types.js";
-import { normalizeEventTimes, describeEventTimeForUser } from "../services/calendarTime.js";
+import type { UnifiedMessage } from "../providers/types.js";
+import { normalizeEventTimes } from "../services/calendarTime.js";
+import {
+  createPlanEvent,
+  updateCalendarEvent,
+  deleteCalendarEvent,
+  listEventsForModel,
+  listCalendarsForModel,
+  setCalendarRoleByRef,
+  setCalendarPrefs,
+  getCalendarPrefs,
+  undoCalendarChange,
+  listCalendarChangesForModel,
+  legacyRef,
+  type CalendarPrefs,
+  type PlanTimes,
+} from "../services/calendarSync.js";
+import { parseAlertsInput, type EventAlert } from "../services/eventAlerts.js";
+import { sendIcloudConnectLink } from "../services/icloudConnect.js";
+import { listIcloudAccounts } from "../db/calendarStore.js";
 import {
   MODEL_FAST,
   MODEL_STRONG,
@@ -211,6 +226,21 @@ export function getClient(): Anthropic {
   return client;
 }
 
+// Shared by create_calendar_event and update_calendar_event (services/eventAlerts.ts).
+const ALERTS_SCHEMA = {
+  type: "array",
+  description:
+    'Event notifications. Each is {"minutes_before": 30} or a clock time {"time": "09:00", "day_offset": 0} (0 = the day of the event, -1 = the day before). E.g. "remind me the day before at 6pm and an hour before" = [{"time":"18:00","day_offset":-1},{"minutes_before":60}].',
+  items: {
+    type: "object",
+    properties: {
+      minutes_before: { type: "number" },
+      time: { type: "string", description: "HH:MM, 24-hour" },
+      day_offset: { type: "number" },
+    },
+  },
+} as const;
+
 const ALWAYS_ON_TOOLS: Anthropic.ToolUnion[] = [
   {
     name: "list_recent_messages",
@@ -254,7 +284,7 @@ const ALWAYS_ON_TOOLS: Anthropic.ToolUnion[] = [
   {
     name: "list_upcoming_events",
     description:
-      "List calendar events for the coming days across all connected accounts. Call this when the user asks about their schedule, meetings, or availability.",
+      "List calendar events for the coming days across all the user's calendars (Google, iCloud, Outlook). Each event has an event_ref (pass it to update_calendar_event/delete_calendar_event), `when` on the user's clock, `on` (which calendars it's on — an event Marlo keeps on several calendars appears ONCE) and its alerts. Call this when the user asks about their schedule, meetings, or availability, and before moving, editing or deleting an event.",
     input_schema: {
       type: "object",
       properties: {
@@ -426,11 +456,10 @@ const ALWAYS_ON_TOOLS: Anthropic.ToolUnion[] = [
   {
     name: "create_calendar_event",
     description:
-      'Create a new event on the user\'s own calendar. This never invites other people — it only ever creates a personal event on the specified account\'s calendar. Pass start/end as the plain LOCAL clock time the user means, with no Z and no offset (e.g. "3pm on 14 Nov" is 2026-11-14T15:00:00). Never convert to UTC or do any timezone arithmetic yourself: the server applies the user\'s own timezone. For an all-day event (a birthday, a day off, a trip spanning days) pass plain dates instead (start 2026-12-19, end 2026-12-22 = the last day, inclusive). For an event happening in a DIFFERENT timezone from the user — a flight, something abroad — still pass the local clock time at that place, and set start_timezone/end_timezone to the IANA zone for that place (e.g. "America/Bogota"). A flight\'s departure and arrival cities are often in different zones, so start_timezone and end_timezone are independent. If the user gave no end time, omit end (it defaults to one hour). For a relative day ("tomorrow", "Friday") call get_current_time first unless today\'s date is already certain. The result\'s saved_as says exactly when the event was saved on the user\'s clock: confirm that time to the user, and if it isn\'t what they asked for, fix it with update_calendar_event before replying. If the result is an error, the event was NOT created — never say it was.',
+      'Add an event to the user\'s calendars. Call this whenever the user tells you about a plan with a date ("dinner with Sam Friday 8pm", "dentist on the 14th at 10") — they want it on their calendar without having to ask. By default it goes on EVERY calendar set as their personal calendar (e.g. Google and iCloud together) and Marlo keeps those copies in sync. Pass calendar="work" only when the user says it\'s work or names their work calendar; only="google"/"icloud"/"outlook" only when they ask for one service ("just put it in my Apple calendar"). This never invites other people. Alerts: omit `alerts` to use the user\'s defaults; pass them only when the user asks for specific notifications. Pass start/end as the plain LOCAL clock time the user means, with no Z and no offset (e.g. "3pm on 14 Nov" is 2026-11-14T15:00:00). Never convert to UTC or do any timezone arithmetic yourself: the server applies the user\'s own timezone. For an all-day event (a birthday, a day off, a trip spanning days) pass plain dates instead (start 2026-12-19, end 2026-12-22 = the last day, inclusive). For an event happening in a DIFFERENT timezone from the user — a flight, something abroad — still pass the local clock time at that place, and set start_timezone/end_timezone to the IANA zone for that place (e.g. "America/Bogota"). A flight\'s departure and arrival cities are often in different zones, so start_timezone and end_timezone are independent. If the user gave no end time, omit end (it defaults to one hour). For a relative day ("tomorrow", "Friday") call get_current_time first unless today\'s date is already certain. The result says saved_as (exactly when it was saved, on the user\'s clock), saved_on (which calendars) and alerts: confirm those briefly ("Added to Google and iCloud: Fri 4 Dec, 20:00. Alerts 1h, 30m, 15m before and 9am."). If saved_as isn\'t what they asked for, fix it with update_calendar_event before replying. If the result is an error, the event was NOT created — never say it was; if it lists calendars, ask the user which to use.',
     input_schema: {
       type: "object",
       properties: {
-        account_id: { type: "number", description: "Which connected account's calendar" },
         title: { type: "string" },
         start: { type: "string", description: "Local start, YYYY-MM-DDTHH:MM:SS with no Z/offset — or YYYY-MM-DD for an all-day event" },
         end: { type: "string", description: "Local end in the same form as start. Optional: defaults to one hour after start (or the same day, for all-day)" },
@@ -446,19 +475,33 @@ const ALWAYS_ON_TOOLS: Anthropic.ToolUnion[] = [
         },
         location: { type: "string" },
         description: { type: "string" },
+        calendar: {
+          type: "string",
+          enum: ["personal", "work"],
+          description: "Which of the user's calendars: personal (default) or work.",
+        },
+        only: {
+          type: "string",
+          enum: ["google", "icloud", "outlook"],
+          description: "Only when the user asks for one service. Omit to add to all of them.",
+        },
+        alerts: ALERTS_SCHEMA,
+        account_id: {
+          type: "number",
+          description: "Rarely needed: one specific Google/Outlook account by id, instead of the user's personal calendars.",
+        },
       },
-      required: ["account_id", "title", "start"],
+      required: ["title", "start"],
     },
   },
   {
     name: "update_calendar_event",
     description:
-      "Reschedule or edit an existing calendar event. Get the event_id from list_upcoming_events first. Only pass the fields that should change. start/end follow create_calendar_event's rules exactly: plain local clock time with no Z/offset (the server applies the user's timezone), plain dates for all-day, and start_timezone/end_timezone only for an event in another timezone. When moving an event, pass both start and end so its length stays what the user expects. The result's saved_as says when it is now saved on the user's clock; an error means nothing changed.",
+      "Move, rename or edit an event, or change its alerts (notifications). Get the event_ref from list_upcoming_events first. An event Marlo added to several calendars is changed on ALL of them in one call — never call this once per calendar. Only pass the fields that should change. start/end follow create_calendar_event's rules exactly: plain local clock time with no Z/offset (the server applies the user's timezone), plain dates for all-day, and start_timezone/end_timezone only for an event in another timezone. When moving an event, pass both start and end so its length stays what the user expects. `alerts` REPLACES the event's alerts with exactly the list given (pass [] to turn them all off); to add one, include the existing ones from list_upcoming_events too. The result's saved_as says when it is now saved on the user's clock; an error means nothing changed.",
     input_schema: {
       type: "object",
       properties: {
-        account_id: { type: "number" },
-        event_id: { type: "string" },
+        event_ref: { type: "string", description: "Copied exactly from list_upcoming_events" },
         title: { type: "string" },
         start: { type: "string", description: "Local start, no Z/offset — see create_calendar_event" },
         end: { type: "string", description: "Local end, no Z/offset — see create_calendar_event" },
@@ -466,22 +509,76 @@ const ALWAYS_ON_TOOLS: Anthropic.ToolUnion[] = [
         end_timezone: { type: "string", description: "IANA timezone name for `end` — see create_calendar_event" },
         location: { type: "string" },
         description: { type: "string" },
+        alerts: ALERTS_SCHEMA,
+        account_id: { type: "number", description: "Legacy: only with event_id, from an older reply" },
+        event_id: { type: "string", description: "Legacy: only with account_id, from an older reply" },
       },
-      required: ["account_id", "event_id"],
     },
   },
   {
     name: "delete_calendar_event",
     description:
-      "Delete/cancel a calendar event. Get the event_id from list_upcoming_events first. Confirm with the user via ask_user_choice(mode=\"confirm\") before deleting unless they were explicit about which event — don't ask in prose.",
+      "Delete/cancel an event. Get the event_ref from list_upcoming_events first; an event Marlo keeps on several calendars is removed from all of them. Confirm with the user via ask_user_choice(mode=\"confirm\") before deleting unless they were explicit about which event — don't ask in prose.",
     input_schema: {
       type: "object",
       properties: {
-        account_id: { type: "number" },
-        event_id: { type: "string" },
+        event_ref: { type: "string", description: "Copied exactly from list_upcoming_events" },
+        account_id: { type: "number", description: "Legacy: only with event_id, from an older reply" },
+        event_id: { type: "string", description: "Legacy: only with account_id, from an older reply" },
       },
-      required: ["account_id", "event_id"],
     },
+  },
+  {
+    name: "list_calendars",
+    description:
+      "List every calendar the user has (Google, iCloud, Outlook) and what each is used for: role personal (new plans go here), work (work plans go here) or none (left out). Call this when the user asks which calendars Marlo uses, or wants to change where plans go.",
+    input_schema: { type: "object", properties: {} },
+  },
+  {
+    name: "set_calendar_role",
+    description:
+      "Set what one calendar is for, when the user says so: \"personal\" (new plans go here), \"work\" (work plans go here) or \"none\" (don't add plans here; still shown on their schedule if it's a main calendar). Several calendars can share a role — plans then go to all of them. Get calendar_ref from list_calendars.",
+    input_schema: {
+      type: "object",
+      properties: {
+        calendar_ref: { type: "string" },
+        role: { type: "string", enum: ["personal", "work", "none"] },
+      },
+      required: ["calendar_ref", "role"],
+    },
+  },
+  {
+    name: "set_calendar_preferences",
+    description:
+      "Turn Marlo's calendar help on or off when the user asks. planning: add plans the user mentions to the calendar without being asked, and put each one on all their personal calendars (Google and iCloud) kept in sync. reminders: WhatsApp reminders before each event (at the event's own alert times, and always 30 minutes before). morning_summary: a 9am WhatsApp list of the day's events. email_offers: asking whether to add bookings and appointments found in their email to the calendar. default_alerts: new events get alerts 1 hour, 30 min and 15 min before plus 9am on the day. Only pass what the user mentioned. Returns the settings now in force.",
+    input_schema: {
+      type: "object",
+      properties: {
+        planning: { type: "boolean" },
+        reminders: { type: "boolean" },
+        morning_summary: { type: "boolean" },
+        email_offers: { type: "boolean" },
+        default_alerts: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "list_calendar_changes",
+    description:
+      "The user's recent calendar changes made by Marlo, newest first, from a log Marlo can't edit: what changed, when, why (chat, an email's Add button, an undo) and whether it was undone. Each has a change_id for undo_calendar_change. Call this when the user asks what you've changed, or before undoing something.",
+    input_schema: { type: "object", properties: { limit: { type: "number", description: "How many, default 15" } } },
+  },
+  {
+    name: "undo_calendar_change",
+    description:
+      "Undo one calendar change Marlo made, by its change_id from list_calendar_changes: an added event is deleted, a moved or edited one is put back exactly as it was, a deleted one is restored on the same calendars. The undo is itself recorded and can be undone. Say what was put back.",
+    input_schema: { type: "object", properties: { change_id: { type: "number" } }, required: ["change_id"] },
+  },
+  {
+    name: "connect_icloud_calendar",
+    description:
+      "Send the user a private link to connect their iCloud (Apple) Calendar. Call this when they want Marlo to use their Apple/iCloud calendar, or to reconnect one marked as needing it. The link opens a page where they enter their Apple ID email and an app-specific password, with steps for making one. NEVER ask for their Apple password or app-specific password in chat, and if they paste one, tell them to delete that message and use the link instead.",
+    input_schema: { type: "object", properties: {} },
   },
   {
     name: "archive_messages",
@@ -1538,7 +1635,7 @@ export async function runTool(
       return messageForModel(message);
     }
     case "list_upcoming_events":
-      return hubListEvents(ownerId, (input.days as number | undefined) ?? 7);
+      return listEventsForModel(ownerId, (input.days as number | undefined) ?? 7, resolveUserTimezone(ownerId).zone ?? "UTC");
     case "find_free_time": {
       const days = (input.days as number | undefined) ?? 7;
       const events = await hubListEvents(ownerId, days);
@@ -1596,21 +1693,93 @@ export async function runTool(
       if ("error" in times) return { error: `Not saved: ${times.error}` };
       const title = typeof input.title === "string" ? input.title.trim() : "";
       if (creating && !title) return { error: "Not saved: the event needs a title." };
-      const details = {
+      let alerts: EventAlert[] | undefined;
+      if (input.alerts !== undefined) {
+        const parsedAlerts = parseAlertsInput(input.alerts);
+        if ("error" in parsedAlerts) return { error: `Not saved: ${parsedAlerts.error}` };
+        alerts = parsedAlerts;
+      }
+      // Plans are kept in the user's own zone; one that isn't known yet falls back to UTC only for
+      // placing alerts — the times themselves were already refused above if they needed it.
+      const zone = homeZone ?? "UTC";
+      const location = typeof input.location === "string" ? input.location : undefined;
+      const description = typeof input.description === "string" ? input.description : undefined;
+      if (creating) {
+        const only = input.only === "outlook" ? "microsoft" : (input.only as "google" | "icloud" | undefined);
+        return createPlanEvent(ownerId, zone, {
+          title,
+          times: times as PlanTimes,
+          ...(location ? { location } : {}),
+          ...(description ? { description } : {}),
+          ...(alerts ? { alerts } : {}),
+          role: input.calendar === "work" ? "work" : "personal",
+          ...(only ? { only } : {}),
+          ...(typeof input.account_id === "number" ? { accountId: input.account_id } : {}),
+          origin: input.origin === "email" ? "email" : "chat",
+        });
+      }
+      const ref =
+        typeof input.event_ref === "string" && input.event_ref.trim()
+          ? input.event_ref
+          : typeof input.account_id === "number" && typeof input.event_id === "string"
+            ? legacyRef(ownerId, input.account_id, input.event_id)
+            : null;
+      if (!ref) return { error: "Not saved: pass the event_ref from list_upcoming_events." };
+      return updateCalendarEvent(ownerId, zone, ref, {
         ...(title ? { title } : {}),
-        location: input.location as string | undefined,
-        description: input.description as string | undefined,
-      };
-      const event = creating
-        ? await hubCreateEvent(ownerId, input.account_id as number, { ...details, ...times, title } as EventInput)
-        : await hubUpdateEvent(ownerId, input.account_id as number, input.event_id as string, { ...details, ...times });
-      // An update that changed only the title or place comes back without times worth restating.
-      const savedAs = event?.start ? describeEventTimeForUser(event.start, event.end, event.allDay, homeZone) : "";
-      return savedAs ? { ...event, saved_as: savedAs } : event;
+        ...(Object.keys(times).length ? { times } : {}),
+        ...(location !== undefined ? { location } : {}),
+        ...(description !== undefined ? { description } : {}),
+        ...(alerts ? { alerts } : {}),
+      });
     }
-    case "delete_calendar_event":
-      await hubDeleteEvent(ownerId, input.account_id as number, input.event_id as string);
-      return { ok: true };
+    case "delete_calendar_event": {
+      const ref =
+        typeof input.event_ref === "string" && input.event_ref.trim()
+          ? input.event_ref
+          : typeof input.account_id === "number" && typeof input.event_id === "string"
+            ? legacyRef(ownerId, input.account_id, input.event_id)
+            : null;
+      if (!ref) return { error: "Pass the event_ref from list_upcoming_events." };
+      return deleteCalendarEvent(ownerId, ref, {}, resolveUserTimezone(ownerId).zone ?? "UTC");
+    }
+    case "list_calendar_changes":
+      return listCalendarChangesForModel(
+        ownerId,
+        resolveUserTimezone(ownerId).zone ?? "UTC",
+        typeof input.limit === "number" ? input.limit : 15
+      );
+    case "undo_calendar_change": {
+      const id = Number(input.change_id);
+      if (!Number.isInteger(id)) return { error: "Pass the change_id from list_calendar_changes." };
+      return undoCalendarChange(ownerId, resolveUserTimezone(ownerId).zone ?? "UTC", id);
+    }
+    case "list_calendars":
+      return listCalendarsForModel(ownerId);
+    case "set_calendar_role": {
+      const role = input.role;
+      if (role !== "personal" && role !== "work" && role !== "none") return { error: "role must be personal, work or none." };
+      return setCalendarRoleByRef(ownerId, String(input.calendar_ref ?? ""), role);
+    }
+    case "set_calendar_preferences": {
+      const patch: Partial<CalendarPrefs> = {};
+      if (typeof input.reminders === "boolean") patch.reminders = input.reminders;
+      if (typeof input.morning_summary === "boolean") patch.morningSummary = input.morning_summary;
+      if (typeof input.email_offers === "boolean") patch.emailOffers = input.email_offers;
+      if (typeof input.default_alerts === "boolean") patch.defaultAlerts = input.default_alerts;
+      if (typeof input.planning === "boolean") patch.planning = input.planning;
+      const prefs = setCalendarPrefs(ownerId, patch);
+      return {
+        ok: true,
+        add_plans_to_all_calendars: prefs.planning,
+        reminders_before_events: prefs.reminders,
+        morning_summary_9am: prefs.morningSummary,
+        ask_about_email_bookings: prefs.emailOffers,
+        default_alerts_on_new_events: prefs.defaultAlerts,
+      };
+    }
+    case "connect_icloud_calendar":
+      return sendIcloudConnectLink(ownerId, phone);
     case "archive_messages":
       return {
         archived: await hubArchiveMessages(
@@ -2426,6 +2595,24 @@ const FLIGHTS_RULE =
 const HOTELS_RULE =
   "- Use search_hotels for hotel prices and availability on given dates — never quote a room rate from memory or from web_search when it can be searched. Say prices are what Google Hotels shows right now and can change, and be clear whether a price is per night or for the whole stay, and for how many people. Mention free cancellation, a deal, or a hotel far from the centre when the result says so. For Google Hotels results, give the website of a hotel you recommend if it has one (one or two at most, not one per hotel listed) and end with the googleHotelsUrl on its own last line after a short label such as \"All options:\" (on WhatsApp it becomes a button). If the result's source is lastminute.com, say the prices are from lastminute.com, give each hotel you recommend with its own bookingUrl, and say it opens a Booking.com search for that hotel where the price may be different. Never say you've booked or held a room — they book from the link.";
 
+// Depends on the user's planning switch (services/calendarSync.ts's getCalendarPrefs): on for
+// admins by default, off for everyone else until they ask.
+function calendarPlanningRule(ownerId: number): string {
+  const always =
+    "- Every calendar change you make is recorded in a log you can't edit. When the user asks what you changed, call " +
+    "list_calendar_changes; when they want something put back (\"undo that\", \"put it back\"), call undo_calendar_change " +
+    "with its change_id. If a calendar tool says it's paused, tell the user plainly and don't retry.";
+  if (!getCalendarPrefs(ownerId).planning) {
+    return (
+      always +
+      "\n- Add, move or delete calendar events only when the user asks you to. If they mention a plan with a date, you may " +
+      "offer once to add it. If create_calendar_event asks which calendar, ask the user."
+    );
+  }
+  return always + "\n" +
+    "- Plans go on the calendar without being asked: when the user tells you about something they're doing at a date or time (\"dinner with Sam Friday 8pm\", \"I'm at the dentist on the 14th\"), add it with create_calendar_event in that same turn and confirm in one line where it went and when. Don't ask first unless the date or time is genuinely unclear. A vague intention with no date (\"we should get lunch sometime\") isn't a plan. It goes on all their personal calendars (Google and iCloud) and stays in sync; say \"work\" only when they do. To move, rename, delete or change notifications for an event, call list_upcoming_events for its event_ref, then make one update/delete call. Marlo changes every copy itself.";
+}
+
 function buildRules(enabled: Set<ToolKey>): string {
   const base = [
     "- Always look up real data with your tools before answering questions about email, calendar, or files — never invent contents.",
@@ -2442,7 +2629,8 @@ function buildRules(enabled: Set<ToolKey>): string {
     "- For a broad or topic-level search (a country, region, or trip name — e.g. \"South America\", \"my Lisbon trip\"), call search_messages multiple times with different concrete sub-terms — city/place names, likely vendor names (airlines, hotels, booking sites), reference codes you already know — before concluding nothing was found. A single broad query is not sufficient; a broad topic phrase rarely appears verbatim in a real subject line.",
     '- Whenever you write an email on the user\'s behalf (a new email, or a reply), never send or draft it silently. Instead call ask_user_choice ALONE with the full draft shown IN the question text itself (any other text you write this same turn is discarded — see ask_user_choice\'s own description) — e.g. question="To: jane@x.com\\nSubject: Re: Thursday\\n\\n<body>\\n\\nReady to send this?" — with mode="confirm", confirm_tool="send_email", confirm_input={account_id, to, subject, body}, editable=true, yes_label="Send", no_label="Leave in Drafts", decline_tool="create_email_draft", decline_input={account_id, to, subject, body}. That renders Edit / Send / Leave in Drafts. Send it only if they tap Send — Leave in Drafts saves it in their mailbox without sending, and Edit comes back to you as a follow-up message asking what to change (draft the revised content and ask again the same way). This applies to Gmail and Outlook accounts alike.',
     "- list_needs_attention only covers unread mail from real people — it deliberately excludes automated/system senders (alerts, receipts, notifications). For a broad ask like \"anything important\", \"check my email\", or \"what am I missing\", also call list_recent_messages/search_messages so automated-but-significant mail (crash/deployment alerts, security notices, government or financial mail) isn't missed. Don't treat a clean list_needs_attention result on its own as \"nothing important\".",
-    "- You can create, edit, and delete calendar events directly on the user's own calendar — these are low-risk and reversible. You can never invite other people to an event; calendar events you create are personal-only.",
+    "- You can create, edit, and delete calendar events directly on the user's own calendars — these are low-risk and reversible. You can never invite other people to an event; calendar events you create are personal-only.",
+    "- iCloud (Apple) Calendar is connected through a link: call connect_icloud_calendar. Never ask for an Apple password or app-specific password in chat.",
     '- You can archive emails and apply labels/categories directly — archiving is fully reversible (the email is just removed from the inbox, never deleted) so you don\'t need to ask permission first, but when the query is broad or ambiguous (e.g. "archive everything" with no filter), confirm first with ask_user_choice(mode="confirm", confirm_tool="archive_messages", confirm_input=<the exact call>) instead of asking in prose.',
     '- To unsubscribe the user from promotional mail, find a recent message from that sender (search_messages), then ALWAYS confirm first with ask_user_choice(mode="confirm", confirm_tool="unsubscribe_from_sender", confirm_input={account_id, message_id}, question naming the sender) — unsubscribing can\'t be undone, and the tool refuses to run without that tap. Afterwards tell the user senders can take a few days to stop; if the result says it needs a link, give them the link; if it isn\'t possible, offer to archive that sender\'s mail instead.',
     "- Use search_contacts to resolve a name to an email address before drafting to someone when you don't already have their address.",
@@ -2485,6 +2673,22 @@ function buildRules(enabled: Set<ToolKey>): string {
   return ["Rules:", ...base, ...(enabled.has("travel") ? travel : []), ...tail].join("\n");
 }
 
+// iCloud calendars live outside `accounts` (db/migrations/calendarSync.ts), so they're listed here.
+function icloudAccountLines(ownerId: number): string {
+  const rows = listIcloudAccounts(ownerId);
+  if (!rows.length) return "";
+  return (
+    "\n" +
+    rows
+      .map(
+        (a) =>
+          `- iCloud Calendar ${a.appleId} (calendar only)` +
+          (a.authBroken ? ' — login stopped working; offer to send a new link with connect_icloud_calendar' : "")
+      )
+      .join("\n")
+  );
+}
+
 export function buildSystemPrompt(
   ownerId: number,
   conversationSummary?: string,
@@ -2494,6 +2698,7 @@ export function buildSystemPrompt(
   const persona = getSetting(ownerId, "persona");
   const name = getSetting(ownerId, "assistant_name") ?? "Marlo";
 
+  const hasIcloudCalendar = listIcloudAccounts(ownerId).length > 0;
   const accountList = accounts.length
     ? accounts
         .map((a) => {
@@ -2506,7 +2711,9 @@ export function buildSystemPrompt(
           return `- id ${a.id}: ${a.email} (${a.provider})${restrictions.length ? ` — ${restrictions.join(", ")}` : ""}`;
         })
         .join("\n")
-    : "(none connected — this user has no mailbox linked. " +
+    : hasIcloudCalendar
+      ? "(no mailbox linked — only an iCloud calendar, listed below. Calendar tools work normally on it. Anything needing email is unavailable: say so plainly in one line and offer to connect an inbox; if they say yes, ask Gmail or Outlook/Hotmail, then call connect_email.)"
+      : "(none connected — this user has no mailbox linked. " +
       (isPhoneActionsConfigured()
         ? "Anything needing email is unavailable. A calendar event can still go on their iPhone: use a make_phone_action calendar_event step rather than asking them to connect. For email,"
         : "Anything needing email or calendar is unavailable:") +
@@ -2602,7 +2809,7 @@ export function buildSystemPrompt(
   return [
     `You are ${name}, a personal assistant that manages the user's connected accounts. ${todayLine}`,
     persona ? `The user described how they want you to behave:\n${persona}` : "",
-    `Connected accounts:\n${accountList}`,
+    `Connected accounts:\n${accountList}${icloudAccountLines(ownerId)}`,
     brokenRule,
     `Local computer folders searchable by file name:\n${folderList}`,
     `What you know about the user (core profile). You may naturally bring up one of these when it's ` +
@@ -2624,6 +2831,7 @@ export function buildSystemPrompt(
     onboardingNote,
     opts.stampedHistory ? STAMPED_HISTORY_RULE : "",
     buildRules(getEnabledTools(ownerId)),
+    calendarPlanningRule(ownerId),
     CHAT_VOICE,
     phonePromptSection(ownerId),
     getEdition(ownerId).promptSection(ownerId),
@@ -3012,7 +3220,11 @@ export async function runAssistantChat(
           };
         }
         try {
-          const result = await runTool(ownerId, toolUse.name, toolUse.input as Record<string, unknown>, phone);
+          // "origin" marks a calendar change as coming from an email's Add button (actionHandlers.ts
+          // runs that tool call itself). The model can't claim it, so the change log stays truthful.
+          const liveInput = { ...(toolUse.input as Record<string, unknown>) };
+          delete liveInput.origin;
+          const result = await runTool(ownerId, toolUse.name, liveInput, phone);
           if (toolUse.name === "search_flights" || toolUse.name === "search_hotels") {
             const rec = (result ?? {}) as Record<string, unknown>;
             for (const key of ["googleFlightsUrl", "googleHotelsUrl"] as const) {

@@ -13,11 +13,16 @@ vi.mock("@anthropic-ai/sdk", () => {
 const mockHubDeleteEvent = vi.fn();
 vi.mock("../services/hub.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/hub.js")>();
-  return { ...actual, hubDeleteEvent: (...args: unknown[]) => mockHubDeleteEvent(...args) };
+  return {
+    ...actual,
+    hubDeleteEvent: (...args: unknown[]) => mockHubDeleteEvent(...args),
+    // Read before deleting, for the calendar change log.
+    hubGetEventSnapshot: async () => ({ title: "Dentist", start: "2026-12-04T10:00:00Z", end: "2026-12-04T11:00:00Z", allDay: false, alertMinutes: null }),
+  };
 });
 
 import { runAssistantChat } from "./assistant.js";
-import { findOrCreateUserByEmail } from "../db/store.js";
+import { findOrCreateUserByEmail, upsertAccount } from "../db/store.js";
 
 let counter = 0;
 function uniqueEmail(prefix: string): string {
@@ -258,9 +263,16 @@ describe("runAssistantChat — confirm-required tools can't be called directly",
     // unaffected by the new gate — runTool itself isn't gated, only the live-turn loop is.
     const { runTool } = await import("./assistant.js");
     const user = findOrCreateUserByEmail(uniqueEmail("confirm-required-delete-confirmed"));
+    const account = upsertAccount(user.id, {
+      provider: "google",
+      email: uniqueEmail("confirm-required-delete-inbox"),
+      accessToken: "t",
+      refreshToken: "r",
+      expiryDate: null,
+    });
 
-    await runTool(user.id, "delete_calendar_event", { account_id: 1, event_id: "evt_1" });
+    await runTool(user.id, "delete_calendar_event", { event_ref: `google:${account.id}:evt_1` });
 
-    expect(mockHubDeleteEvent).toHaveBeenCalledWith(user.id, 1, "evt_1");
+    expect(mockHubDeleteEvent).toHaveBeenCalledWith(user.id, account.id, "evt_1", "primary");
   });
 });

@@ -33,6 +33,7 @@ than deleted, since they still explain the reasoning behind what was built.
 - [feature-use-followups.md](feature-use-followups.md)
 - [email-watches-followups.md](email-watches-followups.md)
 - [forward-email-with-attachments.md](forward-email-with-attachments.md)
+- [calendar-planning-followups.md](calendar-planning-followups.md)
 - [done-voice-note-transcription.md](done-voice-note-transcription.md)
 - [done-admin-version-check.md](done-admin-version-check.md)
 - [done-admin-portal.md](done-admin-portal.md)

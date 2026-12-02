@@ -36,6 +36,7 @@ import { portalRoutes } from "./routes/portalRoutes.js";
 import { joycePortalRoutes } from "./routes/joycePortalRoutes.js";
 import { helpChatRoutes } from "./routes/helpChatRoutes.js";
 import { requireAuth, requireAdmin } from "./middleware/auth.js";
+import { icloudConnectRoutes } from "./routes/icloudConnectRoutes.js";
 import { startScheduler } from "./services/scheduler.js";
 import { startReminderScheduler } from "./services/reminderScheduler.js";
 import { installLogCapture } from "./services/logCapture.js";
@@ -99,6 +100,9 @@ registerBridge();
 // Public: the one route a phone automation (iOS Shortcuts / Android Tasker) hits without any
 // interactive login — gated by its own shared-secret header, resolved to an owner internally.
 app.use(checkinRoutes);
+
+// Public: the iCloud Calendar connect page, reached from a signed one-time WhatsApp link.
+app.use(icloudConnectRoutes);
 
 // Public: the "Marlo" Shortcut calls these with a one-time code and no session.
 app.use(phoneActionRoutes);

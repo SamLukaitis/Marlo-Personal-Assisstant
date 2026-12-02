@@ -8,6 +8,8 @@ import { migrateUsersEmailNullable } from "./migrations/usersEmailNullable.js";
 import { migrateReplayParkMarker } from "./migrations/replayParkMarker.js";
 import { migrateMemoryGraph } from "./migrations/memoryGraph.js";
 import { migrateBusinessLedger } from "./migrations/businessLedger.js";
+import { migrateCalendarSync } from "./migrations/calendarSync.js";
+import { migrateCalendarChangeLog } from "./migrations/calendarChangeLog.js";
 
 // DATA_DIR lets tests (see server/src/test/setup.ts) point this at an isolated temp directory
 // instead of the real server/data — unset in normal dev/production, where this falls back to
@@ -1107,6 +1109,8 @@ if (!userPhoneNumberColumns.includes("last_inbound_at")) {
 // UNIQUE phone slot. See the migration's own comment for the full story.
 migrateReplayParkMarker(db);
 migrateBusinessLedger(db);
+migrateCalendarSync(db);
+migrateCalendarChangeLog(db);
 
 // Which OAuth provider the person picked at the "Gmail or Outlook?" button step of registration
 // — see services/whatsappRegistration.ts. Needed so a later "resend" only re-sends that one link
@@ -3011,6 +3015,10 @@ export interface AttentionDetails {
   summary: string; // one concrete sentence, specifics in *bold*
   kind?: "flight" | "hotel" | "restaurant" | "other";
   eventStart?: string | null; // "YYYY-MM-DD" or ISO date-time (with offset if known)
+  eventEnd?: string | null; // same form as eventStart
+  eventTimezone?: string | null; // IANA zone where it starts
+  location?: string | null;
+  calendarTitle?: string | null; // short event title, for "add to calendar?"
   dueDate?: string | null; // "YYYY-MM-DD"
   reference?: string | null;
   flightNumber?: string | null;
@@ -4770,6 +4778,18 @@ export function deleteUserCompletely(ownerId: number): { deletedDocumentPaths: s
     db.prepare(`DELETE FROM pending_setup WHERE owner_id = ?`).run(ownerId);
     db.prepare(`DELETE FROM onboarding_step_events WHERE owner_id = ?`).run(ownerId);
     db.prepare(`DELETE FROM pending_actions WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_plan_copies WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_plans WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_roles WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_reminder_queue WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_reminder_sent WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_email_offers WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM icloud_accounts WHERE owner_id = ?`).run(ownerId);
+    // The calendar change log is append-only (db/migrations/calendarChangeLog.ts); removing a whole
+    // account is the one deliberate exception, unlocked by a permit for just this owner.
+    db.prepare(`INSERT OR IGNORE INTO calendar_log_purge_permits (owner_id) VALUES (?)`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_change_log WHERE owner_id = ?`).run(ownerId);
+    db.prepare(`DELETE FROM calendar_log_purge_permits WHERE owner_id = ?`).run(ownerId);
     // Two-directional for the same reason as admin_todo_replies below: this owner's own notes
     // left on someone ELSE's unmet request (author_id = ownerId) AND every note anyone left on
     // an unmet request THIS owner generated, which the DELETE FROM unmet_requests right after is

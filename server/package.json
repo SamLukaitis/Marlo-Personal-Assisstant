@@ -20,7 +20,8 @@
     "maps:probe": "tsx src/scripts/mapsProbe.ts",
     "travel:probe": "tsx src/scripts/travelMcpProbe.ts",
     "flights:probe": "tsx src/scripts/flightsProbe.ts",
-    "hotels:probe": "tsx src/scripts/hotelsProbe.ts"
+    "hotels:probe": "tsx src/scripts/hotelsProbe.ts",
+    "icloud:probe": "tsx src/scripts/icloudProbe.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.112.5",

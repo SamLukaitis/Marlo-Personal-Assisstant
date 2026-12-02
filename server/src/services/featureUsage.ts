@@ -61,6 +61,12 @@ const TOOL_AREAS: Record<string, FeatureArea | "helper"> = {
   create_calendar_event: "calendar",
   update_calendar_event: "calendar",
   delete_calendar_event: "calendar",
+  list_calendars: "calendar",
+  set_calendar_role: "calendar",
+  set_calendar_preferences: "calendar",
+  connect_icloud_calendar: "calendar",
+  list_calendar_changes: "calendar",
+  undo_calendar_change: "calendar",
 
   set_reminder: "reminders",
   list_active_reminders: "reminders",

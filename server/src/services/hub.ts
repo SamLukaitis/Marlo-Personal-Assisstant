@@ -11,6 +11,10 @@ import * as g from "../providers/google.js";
 import * as ms from "../providers/microsoft.js";
 import * as local from "../providers/local.js";
 import { eventTimeMs } from "./eventTime.js";
+import { listIcloudAccounts, listAllPlanCopies, type IcloudAccountRow } from "../db/calendarStore.js";
+import { icloudListEventsBetween } from "../providers/icloudCalendar.js";
+import { listCalendarTargets, isReadCalendar, icloudCreds, type CalendarTarget } from "./calendarTargets.js";
+import { getUserTimezone } from "./userTimezone.js";
 import type {
   UnifiedMessage,
   CalendarEvent,
@@ -19,6 +23,7 @@ import type {
   ChatThread,
   ContactHit,
   EventInput,
+  EventSnapshot,
   EmailAttachment,
   SendResult,
   UnsubscribeInfo,
@@ -409,20 +414,14 @@ export async function hubGetAttachment(
 }
 
 export async function hubListEvents(ownerId: number, days = 7): Promise<CalendarEvent[]> {
-  const accounts = listAccounts(ownerId);
-  const results = await Promise.allSettled(
-    accounts.map((a) =>
-      a.provider === "google" ? g.googleListEvents(a, days) : ms.microsoftListEvents(a, days)
-    )
-  );
-  // Providers return different string shapes (UTC "Z", "+02:00" offsets, all-day dates), so
-  // sort by the actual instant rather than comparing the strings.
-  return settleForAccounts(accounts, results).sort((a, b) => eventTimeMs(a.start) - eventTimeMs(b.start));
+  const now = new Date();
+  const { events } = await listAllEvents(ownerId, now, new Date(now.getTime() + days * 24 * 60 * 60 * 1000), { days });
+  return events;
 }
 
 /**
- * Events between two instants across every connected account, for answering "am I free then?".
- * `complete` is false when there is no account at all or any account failed to answer, because a
+ * Events between two instants across every connected calendar, for answering "am I free then?".
+ * `complete` is false when there is no calendar at all or any calendar failed to answer, because a
  * calendar that couldn't be read says nothing about whether the person is free.
  */
 export async function hubListEventsBetween(
@@ -430,15 +429,116 @@ export async function hubListEventsBetween(
   from: Date,
   to: Date
 ): Promise<{ events: CalendarEvent[]; complete: boolean }> {
+  return listAllEvents(ownerId, from, to, {});
+}
+
+// Google, Outlook and iCloud together. Which calendars are read comes from calendarTargets.ts
+// (every main calendar plus any with a role); if the calendar list itself can't be fetched, each
+// Google account falls back to its main calendar so the schedule never goes blank over it.
+// Copies of one Marlo plan (the same event on Google and iCloud) come back as ONE event, with
+// planId and copies set, so nothing downstream sees or reminds about it twice.
+// `days` set = the "next N days" listing (50 per calendar); otherwise an exact window (250).
+async function listAllEvents(
+  ownerId: number,
+  from: Date,
+  to: Date,
+  { days }: { days?: number }
+): Promise<{ events: CalendarEvent[]; complete: boolean }> {
   const accounts = listAccounts(ownerId);
-  if (accounts.length === 0) return { events: [], complete: false };
-  const results = await Promise.allSettled(
+  const icloud = listIcloudAccounts(ownerId);
+  if (accounts.length === 0 && icloud.length === 0) return { events: [], complete: false };
+  const { targets } = await listCalendarTargets(ownerId).catch((err) => {
+    console.error(`hub: couldn't list calendars for user ${ownerId}`, err);
+    return { targets: [] as CalendarTarget[], complete: false };
+  });
+  const zone = getUserTimezone(ownerId) ?? "UTC";
+  const accountResults = await Promise.allSettled(
     accounts.map((a) =>
-      a.provider === "google" ? g.googleListEventsBetween(a, from, to) : ms.microsoftListEventsBetween(a, from, to)
+      days !== undefined
+        ? a.provider === "google"
+          ? g.googleListEvents(a, days, googleReadCalendars(a.id, targets))
+          : ms.microsoftListEvents(a, days)
+        : a.provider === "google"
+          ? g.googleListEventsBetween(a, from, to, 250, googleReadCalendars(a.id, targets))
+          : ms.microsoftListEventsBetween(a, from, to)
     )
   );
-  const complete = results.every((r) => r.status === "fulfilled");
-  return { events: settleForAccounts(accounts, results), complete };
+  const icloudResults = await Promise.allSettled(icloud.map((a) => icloudEvents(a, targets, from, to, zone)));
+  for (const r of icloudResults) {
+    if (r.status === "rejected") console.error(`hub: iCloud calendar read failed for user ${ownerId}: ${describeProviderError(r.reason)}`);
+  }
+  const complete =
+    accountResults.every((r) => r.status === "fulfilled") && icloudResults.every((r) => r.status === "fulfilled");
+  const all = [
+    ...settleForAccounts(accounts, accountResults),
+    ...icloudResults.flatMap((r) => (r.status === "fulfilled" ? r.value : [])),
+  ];
+  // Providers return different string shapes (UTC "Z", "+02:00" offsets, all-day dates), so
+  // sort by the actual instant rather than comparing the strings.
+  return { events: collapsePlanCopies(ownerId, all).sort((a, b) => eventTimeMs(a.start) - eventTimeMs(b.start)), complete };
+}
+
+function googleReadCalendars(accountId: number, targets: CalendarTarget[]): string[] {
+  const ids = targets.filter((t) => t.source === "google" && t.accountId === accountId && isReadCalendar(t)).map((t) => t.calendarId);
+  return ids.length ? ids : ["primary"];
+}
+
+async function icloudEvents(
+  a: IcloudAccountRow,
+  targets: CalendarTarget[],
+  from: Date,
+  to: Date,
+  zone: string
+): Promise<CalendarEvent[]> {
+  if (a.authBroken) throw new Error(`iCloud login for ${a.appleId} needs reconnecting`);
+  const calendars = targets.filter((t) => t.source === "icloud" && t.accountId === a.id && isReadCalendar(t));
+  const perCalendar = await Promise.all(
+    calendars.map(async (t) =>
+      (await icloudListEventsBetween(icloudCreds(a), t.calendarId, from, to, zone)).map(
+        (e): CalendarEvent => ({
+          id: e.href,
+          accountId: a.id,
+          accountEmail: a.appleId,
+          provider: "icloud",
+          title: e.title,
+          start: e.start,
+          end: e.end,
+          ...(e.allDay ? { allDay: true } : {}),
+          ...(e.location ? { location: e.location } : {}),
+          alertMinutes: e.alertMinutes,
+          calendarId: t.calendarId,
+          calendarName: t.calendarName,
+          ...(e.recurring ? { recurring: true } : {}),
+        })
+      )
+    )
+  );
+  return perCalendar.flat();
+}
+
+function collapsePlanCopies(ownerId: number, events: CalendarEvent[]): CalendarEvent[] {
+  const copies = listAllPlanCopies(ownerId);
+  if (!copies.length) return events;
+  const planOf = new Map(copies.map((c) => [`${c.source}:${c.accountId}:${c.eventId}`, c.planId]));
+  const byPlan = new Map<number, CalendarEvent>();
+  const out: CalendarEvent[] = [];
+  for (const e of events) {
+    const planId = planOf.get(`${e.provider}:${e.accountId}:${e.id}`);
+    if (planId === undefined) {
+      out.push(e);
+      continue;
+    }
+    const copy = { provider: e.provider, accountId: e.accountId, accountEmail: e.accountEmail, calendarId: e.calendarId, id: e.id };
+    const first = byPlan.get(planId);
+    if (first) {
+      first.copies = [...(first.copies ?? []), copy];
+      continue;
+    }
+    const merged: CalendarEvent = { ...e, planId, copies: [copy] };
+    byPlan.set(planId, merged);
+    out.push(merged);
+  }
+  return out;
 }
 
 export async function hubSearchFiles(ownerId: number, query: string): Promise<FileHit[]> {
@@ -531,9 +631,15 @@ export async function hubUpdateEvent(
     : ms.microsoftUpdateEvent(account, eventId, input);
 }
 
-export async function hubDeleteEvent(ownerId: number, accountId: number, eventId: string): Promise<void> {
+// One Google/Outlook event as it is now, for the calendar change log.
+export async function hubGetEventSnapshot(ownerId: number, accountId: number, eventId: string, calendarId?: string): Promise<EventSnapshot> {
   const account = requireAccount(ownerId, accountId);
-  if (account.provider === "google") await g.googleDeleteEvent(account, eventId);
+  return account.provider === "google" ? g.googleGetEvent(account, eventId, calendarId) : ms.microsoftGetEvent(account, eventId);
+}
+
+export async function hubDeleteEvent(ownerId: number, accountId: number, eventId: string, calendarId?: string): Promise<void> {
+  const account = requireAccount(ownerId, accountId);
+  if (account.provider === "google") await g.googleDeleteEvent(account, eventId, calendarId);
   else await ms.microsoftDeleteEvent(account, eventId);
 }
 

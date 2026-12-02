@@ -13,6 +13,7 @@ import {
 } from "../db/store.js";
 import { isWhatsAppConfigured } from "../providers/whatsapp.js";
 import { sendToAllNumbers } from "./proactiveDelivery.js";
+import { sendAllDueCalendarReminders } from "./calendarReminders.js";
 
 const REMINDER_CHECK_INTERVAL_MS = 15 * 1000;
 const UNTIL_REPLY_GIVE_UP_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -82,6 +83,11 @@ async function reminderTick(): Promise<void> {
     await runReminderCheckForOwner(ownerId).catch((err) =>
       console.error(`reminderScheduler: check failed for user ${ownerId}`, err)
     );
+  }
+  // Calendar event reminders (calendarReminders.ts): queued by the 5-minute scheduler, sent here
+  // so "15 minutes before" lands within seconds rather than up to 5 minutes late.
+  if (isWhatsAppConfigured()) {
+    await sendAllDueCalendarReminders().catch((err) => console.error("reminderScheduler: calendar reminders failed", err));
   }
 }
 

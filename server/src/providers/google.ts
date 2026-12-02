@@ -9,6 +9,7 @@ import type {
   DraftResult,
   ContactHit,
   EventInput,
+  EventSnapshot,
   EmailAttachment,
   EmailAttachmentMeta,
   SendResult,
@@ -20,6 +21,9 @@ const SCOPES = [
   "https://www.googleapis.com/auth/gmail.modify",
   "https://www.googleapis.com/auth/gmail.compose",
   "https://www.googleapis.com/auth/calendar.events",
+  // Lets Marlo see the user's other Google calendars (e.g. a "Work" one) by name. Accounts that
+  // connected before this was added just see their main calendar (googleListCalendars).
+  "https://www.googleapis.com/auth/calendar.calendarlist.readonly",
   "https://www.googleapis.com/auth/drive.readonly",
   "https://www.googleapis.com/auth/contacts.readonly",
   "https://www.googleapis.com/auth/userinfo.email",
@@ -421,39 +425,79 @@ export async function googleGetAttachment(
 
 export async function googleListEvents(
   account: AccountRow,
-  days: number
+  days: number,
+  calendarIds: string[] = ["primary"]
 ): Promise<CalendarEvent[]> {
   const now = new Date();
-  return googleListEventsBetween(account, now, new Date(now.getTime() + days * 24 * 60 * 60 * 1000), 50);
+  return googleListEventsBetween(account, now, new Date(now.getTime() + days * 24 * 60 * 60 * 1000), 50, calendarIds);
+}
+
+type GoogleReminders = { useDefault?: boolean | null; overrides?: { minutes?: number | null }[] | null } | null | undefined;
+
+// The event's own alerts, or the calendar's defaults when it uses them.
+function googleAlertMinutes(reminders: GoogleReminders, defaults: { minutes?: number | null }[] | null | undefined): number[] {
+  const list = reminders?.useDefault === false ? reminders.overrides ?? [] : defaults ?? [];
+  return list.map((r) => r.minutes).filter((m): m is number => typeof m === "number");
 }
 
 export async function googleListEventsBetween(
   account: AccountRow,
   from: Date,
   to: Date,
-  maxResults = 250
+  maxResults = 250,
+  calendarIds: string[] = ["primary"]
 ): Promise<CalendarEvent[]> {
   const calendar = google.calendar({ version: "v3", auth: authFor(account) });
-  const res = await calendar.events.list({
-    calendarId: "primary",
-    timeMin: from.toISOString(),
-    timeMax: to.toISOString(),
-    singleEvents: true,
-    orderBy: "startTime",
-    maxResults,
-  });
-  return (res.data.items ?? []).map((e) => ({
-    id: e.id ?? "",
-    accountId: account.id,
-    accountEmail: account.email,
-    provider: "google" as const,
-    title: e.summary ?? "(untitled)",
-    start: e.start?.dateTime ?? e.start?.date ?? "",
-    end: e.end?.dateTime ?? e.end?.date ?? "",
-    ...(!e.start?.dateTime && e.start?.date ? { allDay: true } : {}),
-    location: e.location ?? undefined,
-    link: e.htmlLink ?? undefined,
-  }));
+  const perCalendar = await Promise.all(
+    calendarIds.map(async (calendarId) => {
+      const res = await calendar.events.list({
+        calendarId,
+        timeMin: from.toISOString(),
+        timeMax: to.toISOString(),
+        singleEvents: true,
+        orderBy: "startTime",
+        maxResults,
+      });
+      const defaults = (res.data as { defaultReminders?: { minutes?: number | null }[] }).defaultReminders;
+      return (res.data.items ?? []).map((e) => ({
+        ...eventToCalendarEvent(account, e),
+        alertMinutes: googleAlertMinutes(e.reminders, defaults),
+        ...(calendarId !== "primary" ? { calendarId } : {}),
+        ...(e.recurringEventId ? { recurring: true } : {}),
+      }));
+    })
+  );
+  return perCalendar.flat();
+}
+
+export interface GoogleCalendarInfo {
+  id: string;
+  name: string;
+  primary: boolean;
+  writable: boolean;
+}
+
+// Needs the calendarlist scope; an account connected before that scope was added gets just its
+// main calendar, which is all it could use before anyway.
+export async function googleListCalendars(account: AccountRow): Promise<GoogleCalendarInfo[]> {
+  const calendar = google.calendar({ version: "v3", auth: authFor(account) });
+  try {
+    const res = await calendar.calendarList.list({ maxResults: 100 });
+    const items = (res.data.items ?? [])
+      .filter((c) => c.id)
+      .map((c) => ({
+        id: c.primary ? "primary" : (c.id as string),
+        name: c.primary ? c.summary || account.email : c.summaryOverride || c.summary || (c.id as string),
+        primary: !!c.primary,
+        writable: c.accessRole === "owner" || c.accessRole === "writer",
+      }));
+    if (items.some((c) => c.primary)) return items;
+    return [{ id: "primary", name: account.email, primary: true, writable: true }, ...items];
+  } catch (err) {
+    const status = (err as { code?: number; status?: number }).code ?? (err as { status?: number }).status;
+    if (status !== 403 && status !== 401) console.error("google: calendarList.list failed", err);
+    return [{ id: "primary", name: account.email, primary: true, writable: true }];
+  }
 }
 
 export async function googleSearchFiles(
@@ -483,6 +527,7 @@ export async function googleSearchFiles(
 function eventToCalendarEvent(account: AccountRow, e: {
   id?: string | null;
   summary?: string | null;
+  reminders?: GoogleReminders;
   start?: { dateTime?: string | null; date?: string | null } | null;
   end?: { dateTime?: string | null; date?: string | null } | null;
   location?: string | null;
@@ -517,13 +562,51 @@ function googleEventTime(value: string, timeZone: string | undefined, allDay: bo
   return allDay ? { date: value, dateTime: null } : { dateTime: value, timeZone, date: null };
 }
 
+// One event as it is now, for the calendar change log (so a change can be undone). alertMinutes
+// null = the event uses the calendar's default alerts.
+export async function googleGetEvent(
+  account: AccountRow,
+  eventId: string,
+  calendarId = "primary"
+): Promise<EventSnapshot> {
+  const calendar = google.calendar({ version: "v3", auth: authFor(account) });
+  const res = await calendar.events.get({ calendarId, eventId });
+  const e = res.data;
+  const allDay = !e.start?.dateTime && !!e.start?.date;
+  return {
+    title: e.summary ?? "",
+    start: e.start?.dateTime ?? e.start?.date ?? "",
+    end: e.end?.dateTime ?? e.end?.date ?? "",
+    allDay,
+    ...(e.start?.timeZone ? { startTimeZone: e.start.timeZone } : {}),
+    ...(e.end?.timeZone ? { endTimeZone: e.end.timeZone } : {}),
+    ...(e.location ? { location: e.location } : {}),
+    ...(e.description ? { description: e.description } : {}),
+    alertMinutes: e.reminders?.useDefault === false ? (e.reminders.overrides ?? []).map((r) => r.minutes ?? 0) : null,
+  };
+}
+
+// Google takes up to 5 popup reminders, each 0..40320 minutes before the start.
+function googleRemindersBody(alertMinutes: number[]) {
+  const minutes = [...new Set(alertMinutes.filter((m) => m >= 0 && m <= 40320))].sort((a, b) => b - a).slice(0, 5);
+  return { useDefault: false, overrides: minutes.map((m) => ({ method: "popup", minutes: m })) };
+}
+
+function withCalendar(event: CalendarEvent, calendarId: string | undefined, alertMinutes?: number[]): CalendarEvent {
+  return {
+    ...event,
+    ...(calendarId && calendarId !== "primary" ? { calendarId } : {}),
+    ...(alertMinutes ? { alertMinutes } : {}),
+  };
+}
+
 export async function googleCreateEvent(
   account: AccountRow,
   input: EventInput
 ): Promise<CalendarEvent> {
   const calendar = google.calendar({ version: "v3", auth: authFor(account) });
   const res = await calendar.events.insert({
-    calendarId: "primary",
+    calendarId: input.calendarId ?? "primary",
     requestBody: {
       summary: input.title,
       location: input.location,
@@ -531,9 +614,10 @@ export async function googleCreateEvent(
       start: input.allDay ? { date: input.start } : { dateTime: input.start, timeZone: input.startTimeZone },
       end: input.allDay ? { date: input.end } : { dateTime: input.end, timeZone: input.endTimeZone },
       colorId: colorForAccount(account.id),
+      ...(input.alertMinutes ? { reminders: googleRemindersBody(input.alertMinutes) } : {}),
     },
   });
-  return eventToCalendarEvent(account, res.data);
+  return withCalendar(eventToCalendarEvent(account, res.data), input.calendarId, input.alertMinutes);
 }
 
 export async function googleUpdateEvent(
@@ -543,7 +627,7 @@ export async function googleUpdateEvent(
 ): Promise<CalendarEvent> {
   const calendar = google.calendar({ version: "v3", auth: authFor(account) });
   const res = await calendar.events.patch({
-    calendarId: "primary",
+    calendarId: input.calendarId ?? "primary",
     eventId,
     requestBody: {
       ...(input.title !== undefined ? { summary: input.title } : {}),
@@ -551,14 +635,23 @@ export async function googleUpdateEvent(
       ...(input.description !== undefined ? { description: input.description } : {}),
       ...(input.start !== undefined ? { start: googleEventTime(input.start, input.startTimeZone, input.allDay) } : {}),
       ...(input.end !== undefined ? { end: googleEventTime(input.end, input.endTimeZone, input.allDay) } : {}),
+      ...(input.alertMinutes ? { reminders: googleRemindersBody(input.alertMinutes) } : {}),
+      ...(input.alertsUseDefault ? { reminders: { useDefault: true, overrides: [] } } : {}),
     },
   });
-  return eventToCalendarEvent(account, res.data);
+  return withCalendar(eventToCalendarEvent(account, res.data), input.calendarId, input.alertMinutes);
 }
 
-export async function googleDeleteEvent(account: AccountRow, eventId: string): Promise<void> {
+export async function googleDeleteEvent(account: AccountRow, eventId: string, calendarId = "primary"): Promise<void> {
   const calendar = google.calendar({ version: "v3", auth: authFor(account) });
-  await calendar.events.delete({ calendarId: "primary", eventId });
+  try {
+    await calendar.events.delete({ calendarId, eventId });
+  } catch (err) {
+    // Already deleted (on the phone, or a second copy of the same request) is what was asked for.
+    const status = (err as { code?: number }).code;
+    if (status === 410 || status === 404) return;
+    throw err;
+  }
 }
 
 export async function googleArchiveMessages(

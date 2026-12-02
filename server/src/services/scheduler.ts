@@ -1,3 +1,6 @@
+import { refreshCalendarReminders } from "./calendarReminders.js";
+import { sendDueCalendarOffers } from "./calendarOffers.js";
+import { pruneCalendarReminderLedger } from "../db/calendarStore.js";
 import { getBriefingSettings, getTodaysBriefing, refreshBriefing } from "./briefing.js";
 import { withMessageCache } from "./hub.js";
 import {
@@ -245,7 +248,12 @@ async function tick(): Promise<void> {
     // After the alert scan so mail that arrived just before the digest time is in it. Not gated on
     // the digest mode: a user who switches back to instant with mail still queued still gets it.
     await runStep(ownerId, "email digest", () => flushEmailDigestIfDue(ownerId));
+    // Rebuilds this user's WhatsApp event reminders from their calendars, so moved or deleted
+    // events are reflected within a tick. Sending happens on reminderScheduler.ts's 15s loop.
+    await runStep(ownerId, "calendar reminders", () => refreshCalendarReminders(ownerId));
+    await runStep(ownerId, "calendar offers", () => sendDueCalendarOffers(ownerId));
   }
+  pruneCalendarReminderLedger();
   // Not per-owner: a stalled Shortcut run is found across all users in one pass. The tick runs
   // every 5 minutes, so a stalled run is reported 5-10 minutes after the tap.
   await runStep(null, "phone action sweep", () => sweepStalledPhoneActions());

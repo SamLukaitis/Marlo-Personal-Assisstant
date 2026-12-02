@@ -29,9 +29,10 @@ export interface UnsubscribeInfo {
 
 export interface CalendarEvent {
   id: string;
+  // For an iCloud event this is the icloud_accounts id (a separate numbering from `accounts`).
   accountId: number;
   accountEmail: string;
-  provider: Provider;
+  provider: Provider | "icloud";
   title: string;
   // A zoned ISO datetime ("...Z" or "...+02:00"), or for an all-day event a plain "YYYY-MM-DD"
   // (end exclusive). Compare/bucket these with services/eventTime.ts, never new Date() or strings.
@@ -40,6 +41,17 @@ export interface CalendarEvent {
   allDay?: boolean;
   location?: string;
   link?: string;
+  // Minutes before the start each of the event's own alerts fires, when the calendar says
+  // (negative = after the start, all-day events only). See services/eventAlerts.ts.
+  alertMinutes?: number[];
+  // Which calendar in the account; absent = the account's main calendar.
+  calendarId?: string;
+  calendarName?: string;
+  recurring?: boolean;
+  // Set when this event is one Marlo created and keeps on several calendars (calendarSync.ts):
+  // the copies are collapsed into this one entry by hub.ts.
+  planId?: number;
+  copies?: { provider: Provider | "icloud"; accountId: number; accountEmail: string; calendarId?: string; id: string }[];
 }
 
 export interface FileHit {
@@ -116,4 +128,25 @@ export interface EventInput {
   allDay?: boolean;
   location?: string;
   description?: string;
+  // Which calendar in the account; omitted = the account's main ("primary") calendar.
+  calendarId?: string;
+  // Undo only: put the event back on the calendar's default alerts (Google).
+  alertsUseDefault?: boolean;
+  // The event's alerts as minutes before the start (computed by services/eventAlerts.ts from the
+  // user's alert choices). Omitted = leave the calendar's own default / current alerts alone.
+  alertMinutes?: number[];
+}
+
+// An event as it was at one moment, kept in the calendar change log so a change can be undone.
+// alertMinutes null = the calendar's default alerts.
+export interface EventSnapshot {
+  title: string;
+  start: string;
+  end: string;
+  allDay: boolean;
+  startTimeZone?: string;
+  endTimeZone?: string;
+  location?: string;
+  description?: string;
+  alertMinutes: number[] | null;
 }
